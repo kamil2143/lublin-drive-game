@@ -1,36 +1,97 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Lublin 3D – jazda po mieście
 
-## Getting Started
-
-First, run the development server:
+Przeglądarkowa gra samochodowa 3D (swobodna jazda + czasówki) po prawdziwym Lublinie:
+fotogrametria **Google Photorealistic 3D Tiles** (przez Cesium Ion) + sieć ulic z OpenStreetMap.
+Next.js 15 + TypeScript + CesiumJS + Tailwind CSS.
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install
+cp .env.example .env.local   # wpisz token Cesium Ion
+npm run dev                  # http://localhost:3000
+npm run build                # build produkcyjny (nie uruchamiaj w trakcie npm run dev)
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Model 3D (`.env.local`, wzór w `.env.example`)
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+| Zmienna | Opis |
+|---|---|
+| `NEXT_PUBLIC_CESIUM_ION_TOKEN` | token Cesium Ion z dodanym zasobem *Google Photorealistic 3D Tiles* (ID 2275207); bez niego gra poprosi o token |
+| `NEXT_PUBLIC_MAP_SOURCE` | `google` (domyślnie) lub `local` – mapa GUGiK z `npm run build:map` |
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Google Map Tiles przez Cesium Ion mają wspólny limit 150 sesji/min – przy błędzie 429 gra sama ponawia
+połączenie. Kafelki, których Google nie udostępnia (404), są traktowane jak puste, a dziurę wypełnia
+teren Cesium ze zdjęciem lotniczym – reszta okolicy wczytuje się wtedy w pełnej szczegółowości.
 
-## Learn More
+## Obszar gry
 
-To learn more about Next.js, take a look at the following resources:
+Jazda odbywa się w obrysie zdefiniowanym w `src/lib/geo/playArea.ts`: Śródmieście, Stare Miasto,
+Wieniawa, Sławinek, Rury, LSM, Miasteczko Akademickie, Politechnika Lubelska, Arena Lublin, Aqua Lublin,
+Dworzec PKP i Dworzec Metropolitalny. Na granicy stoi niewidzialna ściana, a na mapie obszar jest
+obrysowany przerywaną linią (reszta przyciemniona). Po zmianie obrysu wygeneruj dane ponownie.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Dane OpenStreetMap
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+```bash
+npm run fetch:lublin-roads              # używa cache w .cache/overpass
+npm run fetch:lublin-roads -- --fresh   # pobiera od nowa z Overpass API
+```
 
-## Deploy on Vercel
+Skrypt `scripts/fetch-lublin.ts` przycina drogi do obszaru gry i zapisuje:
+- `public/data/lublin-network.json` – graf dróg, dzielnice Lublina, parki, woda, rzeki,
+- `src/data/lublin-pois.ts` – miejsca (definicje w `scripts/poi-defs.ts`) przyciągnięte do jezdni.
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Architektura
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```
+src/lib/geo/coords.ts        WGS84 ⇄ ECEF ⇄ lokalny ENU (x=wschód, y=góra, z=południe)
+src/lib/geo/network.ts       graf dróg, indeks przestrzenny, najbliższa ulica, dzielnica
+src/lib/geo/playArea.ts      obrys obszaru gry (wspólny dla danych, mapy i auta)
+src/lib/geo/astar.ts         A* – nawigacja GPS i trasy wyścigów
+src/lib/map/MapLayers.ts     mapa i minimapa (Canvas 2D, Path2D)
+src/components/game/
+  CesiumWorld.ts             Cesium: kafelki Google, niebo, wyostrzanie CAS, filtrowanie tekstur
+  TilePicker.ts              raycasty CPU po trójkątach kafelków (grunt i przeszkody)
+  CarModel.ts                model auta (lakier, koła, światła)
+  CarController.ts           fizyka arcade z asystentem stabilności
+  FollowCamera.ts            kamera: TPP blisko/daleko, maska, lot ptaka
+  EngineAudio.ts             syntezator silnika i opon (Web Audio API)
+  Game.ts                    pętla gry, start z wczytaniem okolicy, GPS, wyścigi, granica obszaru
+  StudioRoot.tsx             /studio (tylko dev): zdjęcia i film do menu
+src/components/hud/          menu, ekran ładowania, prędkościomierz, minimapa, pełna mapa, panele
+```
+
+## Sterowanie
+
+`W/S` lub `↑/↓` gaz/hamulec · `A/D` lub `←/→` skręt · `Spacja` ręczny · `R` reset na drogę · `C` kamera ·
+`N` nowy cel · `L` światła · `M` wycisz · przeciąganie myszą – obrót kamery.
+
+Najlepsze czasy wyścigów zapisują się w `localStorage`.
+
+## Atrybucja
+
+Dane: © OpenStreetMap contributors (ODbL). W trybie Google: © Google (wymagane wyświetlanie atrybucji).
+
+## Film i zdjęcia menu / ekranu ładowania
+
+Tło menu i ekranów ładowania to film z przelotu nad Lublinem (`public/videos/`), a gdy go brak – zdjęcia (`public/slides/`).
+Gra nigdy nie robi ich przy starcie. Przygotowuje je studio (tylko `npm run dev`):
+
+1. otwórz `http://localhost:3000/studio`,
+2. „Zdjęcia” – 5 ujęć w pełnej ostrości (~4 min),
+3. „Film (40 s)” – każda klatka czeka na komplet kafelków, potem kodowanie VP9 w przeglądarce (~25–30 min, nie przełączaj karty).
+
+Zdjęcia i film pochodzą z Google Photorealistic 3D Tiles – przed publikacją gry sprawdź warunki Map Tiles API.
+
+## Mapa 3D Lublina (GUGiK) – opcja offline
+
+Domyślnie gra używa fotogrametrii Google (prawdziwe tekstury, token Cesium Ion). Warunki Map Tiles API nie pozwalają
+zapisywać kafelków Google na dysku, więc okolica startu wczytuje się pod ekranem ładowania, a dalej – na zaś przed autem.
+Alternatywnie (`NEXT_PUBLIC_MAP_SOURCE=local`) gra jeździ po własnej mapie zbudowanej z otwartych danych GUGiK (geoportal.gov.pl):
+modele budynków LOD2 (CityGML), ortofotomapa wysokiej rozdzielczości (WMS) i NMT (WCS).
+
+```bash
+npm run build:map   # pobiera dane GUGiK i buduje public/map (kafelki glb + tileset.json + manifest.json)
+```
+
+Przy pierwszym wejściu gracz klika „Pobierz mapę” – pliki trafiają do Cache Storage przeglądarki
+(service worker `public/map-sw.js`), więc kolejne uruchomienia startują od razu i bez doczytywania.

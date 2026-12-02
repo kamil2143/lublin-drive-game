@@ -1,0 +1,27 @@
+[
+  {
+    "id": "zamek",
+    "name": "Zamek Lubelski",
+    "src": "/slides/zamek.jpg?v=1796230407502"
+  },
+  {
+    "id": "brama-krakowska",
+    "name": "Brama Krakowska i Stare Miasto",
+    "src": "/slides/brama-krakowska.jpg?v=1796230449744"
+  },
+  {
+    "id": "plac-litewski",
+    "name": "Plac Litewski",
+    "src": "/slides/plac-litewski.jpg?v=1796230497209"
+  },
+  {
+    "id": "csk",
+    "name": "Centrum Spotkania Kultur",
+    "src": "/slides/csk.jpg?v=1796230542008"
+  },
+  {
+    "id": "ogrod-saski",
+    "name": "Ogród Saski",
+    "src": "/slides/ogrod-saski.jpg?v=1796230574421"
+  }
+]

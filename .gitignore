@@ -39,3 +39,12 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+.cache
+!.env.example
+
+# CesiumJS – kopiowany z node_modules przez scripts/copy-cesium.mjs
+/public/cesium
+/.next-build
+
+# mapa 3D generowana przez npm run build:map (dane GUGiK)
+/public/map
