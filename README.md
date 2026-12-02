@@ -1,8 +1,19 @@
-# Lublin 3D – jazda po mieście
+# Lublin 3D Drive
 
-Przeglądarkowa gra samochodowa 3D (swobodna jazda + czasówki) po prawdziwym Lublinie:
-fotogrametria **Google Photorealistic 3D Tiles** (przez Cesium Ion) + sieć ulic z OpenStreetMap.
-Next.js 15 + TypeScript + CesiumJS + Tailwind CSS.
+> Przeglądarkowa gra samochodowa 3D (swobodna jazda oraz wyścigi czasowe) osadzona w rzeczywistej topografii i zabudowie Lublina — zbudowana w oparciu o **Google Photorealistic 3D Tiles**, graf drogowy **OpenStreetMap** oraz silnik **CesiumJS**.
+
+![Next.js](https://img.shields.io/badge/Next.js-15-black?logo=next.js)
+![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)
+![CesiumJS](https://img.shields.io/badge/CesiumJS-3D_Tiles-6CADDF)
+![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-38B2AC?logo=tailwind-css&logoColor=white)
+
+## Zagraj online (bez instalacji)
+
+Aktualna wersja gry jest dostępna bezpośrednio w przeglądarce: **[lublin-drive-game.vercel.app](https://lublin-drive-game.vercel.app)**
+
+> **Wskazówka:** Dla najlepszej płynności (60 FPS) zalecana jest przeglądarka z włączoną akceleracją sprzętową (Chrome / Edge / Brave).
+
+## Uruchomienie lokalne
 
 ```bash
 npm install
