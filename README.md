@@ -78,10 +78,6 @@ src/components/hud/          menu, ekran ładowania, prędkościomierz, minimapa
 
 Najlepsze czasy wyścigów zapisują się w `localStorage`.
 
-## Atrybucja
-
-Dane: © OpenStreetMap contributors (ODbL). W trybie Google: © Google (wymagane wyświetlanie atrybucji).
-
 ## Film i zdjęcia menu / ekranu ładowania
 
 Tło menu i ekranów ładowania to film z przelotu nad Lublinem (`public/videos/`), a gdy go brak – zdjęcia (`public/slides/`).
@@ -106,3 +102,18 @@ npm run build:map   # pobiera dane GUGiK i buduje public/map (kafelki glb + tile
 
 Przy pierwszym wejściu gracz klika „Pobierz mapę” – pliki trafiają do Cache Storage przeglądarki
 (service worker `public/map-sw.js`), więc kolejne uruchomienia startują od razu i bez doczytywania.
+
+## Jak powstał projekt
+
+Kod aplikacji w TypeScript i CesiumJS powstał w dużej mierze przy użyciu **Claude Code (Claude Opus 5.5)**, natomiast po mojej stronie było kierowanie całym projektem i jego warstwą techniczną:
+
+* **Koncepcja i dane:** dobór stosu technologicznego (`Next.js`, `CesiumJS`, `Overpass API`), wyznaczenie obszaru gry w Lublinie oraz przygotowanie skryptów pobierających sieć dróg z OpenStreetMap i danych GUGiK.
+* **Testy i poprawki:** wyłapywanie problemów podczas jazdy (m.in. klatkowanie przy dużym oknie, kolizje z zeskanowanymi autami na skrzyżowaniach, błędy ustawienia kamer i fizyki poślizgu) oraz zlecanie konkretnych poprawek.
+* **Wdrożenie:** konfiguracja zmiennych środowiskowych, obsługa limitów API i postawienie gotowej gry na Vercel.
+
+Projekt powstał przede wszystkim po to, żeby w praktyce nauczyć się pracować z agentami kodującymi (**Claude Code / Claude Opus**) oraz przećwiczyć prowadzenie projektu **end-to-end** — od surowego pomysłu i doboru darmowych źródeł danych po działającą aplikację wdrożoną w sieci.
+
+## Atrybucja
+
+Dane: © OpenStreetMap contributors (ODbL). W trybie Google: © Google (wymagane wyświetlanie atrybucji).
+
