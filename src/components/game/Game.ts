@@ -15,6 +15,7 @@ import type { CarModel } from "./CarModel";
 import { CarController, type Controls } from "./CarController";
 import { FollowCamera } from "./FollowCamera";
 import { EngineAudio } from "./EngineAudio";
+import { Radio } from "./Radio";
 import { WebmWriter } from "@/lib/video/webm";
 import { slideStore } from "@/lib/game/slides";
 
@@ -27,6 +28,8 @@ export interface Target {
 
 const ARRIVE_RADIUS = 20;
 const CHECKPOINT_RADIUS = 14;
+/** pół szerokości bramy punktu kontrolnego (cała jezdnia, także dwujezdniowa) */
+const GATE_HALF = 15;
 const LOOKAHEAD = false;
 const SETTLE_TIME = 0.8; // s bez oczekujących kafelków, zanim wpuścimy gracza
 const NEUTRAL: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: false, nitro: false };
@@ -55,7 +58,18 @@ type SpawnState = {
   t: number; settle: number; progress: number; baseY: number;
   views: PreloadView[]; vi: number; viewT: number;
 };
-type RaceRun = { route: RaceRoute; points: { x: number; z: number }[]; idx: number; start: number; countdownEnd: number };
+type RacePoint = { x: number; z: number; dx: number; dz: number };
+type RaceRun = {
+  route: RaceRoute;
+  points: RacePoint[];
+  idx: number;
+  start: number;
+  countdownEnd: number;
+  /** pełna trasa wyścigu (x,z,…) – wykrywanie jazdy pod prąd */
+  path: Float64Array;
+  pathIdx: number;
+  wrongT: number;
+};
 
 export class Game {
   world = new CesiumWorld();
@@ -64,6 +78,7 @@ export class Game {
   carModel!: CarModel;
   cam!: FollowCamera;
   audio = new EngineAudio();
+  radio = new Radio();
   target: Target | null = null;
   /** trasa A* do celu – lista punktów [x,z,...] (od auta do celu) */
   route: Float64Array | null = null;
@@ -83,6 +98,9 @@ export class Game {
   private cineT = 0;
   private cineGround = new Map<number, number>();
   private spawn: SpawnState | null = null;
+  /** przelot kamery po wczytaniu: z góry, łukiem wokół auta, do pozycji zza auta */
+  private intro: { t: number; dur: number; aStart: number; aEnd: number; rEnd: number; hEnd: number } | null = null;
+  private introQ = new THREE.Quaternion();
   private marker!: Marker;
   private raceMarkers: Marker[] = [];
   private race: RaceRun | null = null;
@@ -93,7 +111,9 @@ export class Game {
   private colorBuild: Promise<void> | null = null;
   private headlightsOn = false;
 
-  constructor(private container: HTMLElement, private creditContainer: HTMLElement) {}
+  constructor(private container: HTMLElement, private creditContainer: HTMLElement) {
+    this.radio.onInfo = (msg) => hud.toast(msg);
+  }
 
   async init(token: string, googleAvailable: boolean, localMap = false, opts: { studio?: boolean } = {}) {
     const s = hud.get().settings;
@@ -114,6 +134,7 @@ export class Game {
 
     hud.set({ gpu: this.world.gpu });
     this.world.setFinish(s.sharpen !== false);
+    this.world.setMsaa(s.msaa ?? 2);
     if (this.world.gpu.integrated) console.warn("Gra działa na zintegrowanej grafice:", this.world.gpu.name);
     this.carModel = await this.world.buildCar(s.carColor);
     if (this.disposed) return;
@@ -126,6 +147,9 @@ export class Game {
     this.car.frozen = true;
     this.cam = new FollowCamera(this.world.camera3);
     this.cam.occlusion = this.world.occlusion;
+    this.cam.onRoad = this.car.onRoad;
+    this.world.setRoadNetwork(this.network);
+    this.cam.ground = (x, z, fromY) => this.world.groundHeight(x, z, fromY, 40);
     this.cam.sensitivity = s.sensitivity;
     this.marker = this.world.createMarker("#c026d3", 9);
     this.marker.setVisible(false);
@@ -147,7 +171,6 @@ export class Game {
     this.cineIdx = 0;
     this.cineT = 0;
     hud.set({ phase: "menu", loadingProgress: 1, source: this.world.source, attribution: this.world.attribution });
-    this.world.setMenuFx(false);
     this.last = performance.now();
     this.loop();
   }
@@ -162,16 +185,27 @@ export class Game {
     if (st.phase === "playing" && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space", "Tab"].includes(k)) e.preventDefault();
     this.keys.add(k);
     if (st.phase !== "playing" || e.repeat) return;
+    if (this.intro) {
+      if (["KeyW", "KeyS", "ArrowUp", "ArrowDown", "Space", "Enter", "Escape"].includes(k)) this.skipIntro();
+      return;
+    }
     if (k === "KeyR") this.resetCar();
     if (k === "KeyC") hud.set({ cameraMode: this.cam.cycle() });
     if (k === "KeyN") this.newTarget();
     if (k === "KeyK") hud.setSettings({ sound: !st.settings.sound });
     if (k === "KeyL") this.headlights = !this.headlights;
+    if (k === "KeyZ") this.setBlinker(this.blinker === -1 ? 0 : -1);
+    if (k === "KeyX") this.setBlinker(this.blinker === 1 ? 0 : 1);
     if (k === "KeyG") this.toggleGearbox();
     if (k === "KeyE") this.car.shiftUp();
     if (k === "KeyQ") this.car.shiftDown();
+    if (k === "KeyV") void this.radio.cycle().then(() => hud.setSettings({ radioStation: this.radio.station }));
     if (k === "KeyM" || k === "Tab") this.openMap();
-    if (k === "Escape") hud.set({ panel: st.panel ? null : "help" });
+    // Esc: zamyka otwarty panel, a w trakcie jazdy otwiera mapę (pomoc pod przyciskiem „?”)
+    if (k === "Escape") {
+      if (st.panel) hud.set({ panel: null });
+      else this.openMap();
+    }
   };
   get headlights() { return this.headlightsOn; }
   set headlights(v: boolean) { this.headlightsOn = v; this.carModel?.setHeadlights(v); }
@@ -240,8 +274,8 @@ export class Game {
   start(mode: GameMode, startId: string, raceId?: string) {
     this.audio.start();
     this.applySettings(hud.get().settings);
+    this.resumeRadio();
     this.clearRace();
-    this.world.setMenuFx(false);
     hud.set({ phase: "playing", mode, startId, panel: null, mapOpen: false });
     if (mode === "race") {
       const r = RACE_ROUTES.find((x) => x.id === raceId) ?? RACE_ROUTES[0];
@@ -254,17 +288,25 @@ export class Game {
     this.cam.reset();
   }
 
+  /** zapamiętana stacja radia gra dalej po rozpoczęciu jazdy (kliknięcie „Jedź” = gest użytkownika) */
+  private resumeRadio() {
+    const idx = hud.get().settings.radioStation ?? -1;
+    if (idx >= 0 && this.radio.station < 0) void this.radio.tune(idx);
+  }
+
   toMenu() {
     this.clearRace();
     this.spawn = null;
-    hud.set({ phase: "menu", panel: null, mapOpen: false, spawn: { ...hud.get().spawn, active: false } });
-    this.world.setMenuFx(false);
+    this.intro = null;
+    this.world.cleaner.budgetMs = 2.5;
+    hud.set({ phase: "menu", panel: null, mapOpen: false, intro: false, spawn: { ...hud.get().spawn, active: false } });
   }
 
   quickRace() {
     const r = RACE_ROUTES[this.raceCycle++ % RACE_ROUTES.length];
     hud.set({ mode: "race", phase: "playing", panel: null, mapOpen: false });
     this.audio.start();
+    this.resumeRadio();
     this.startRace(r);
     this.cam.reset();
   }
@@ -280,6 +322,8 @@ export class Game {
   /** start w nowym miejscu – ekran wczytywania, aż fotogrametria wokół będzie w pełni ostra */
   spawnAt(x: number, z: number, heading: number, label = "Wczytywanie fotogrametrii Lublina…") {
     this.car.frozen = true;
+    this.intro = null;
+    if (hud.get().intro) hud.set({ intro: false });
     const baseY = this.world.sampleHeight(x, z) ?? this.car.position.y;
     this.world.smoke?.clear();
     // widoki z góry/ukośne nie potrzebują ostrości ulicy – pełna ostrość wraca w etapie zza auta
@@ -291,6 +335,8 @@ export class Game {
   private updateSpawn(dt: number) {
     const sp = this.spawn!;
     sp.t += dt;
+    // pod ekranem ładowania czyszczenie latających brył ma dużo czasu – w jeździe już nie zabiera klatek
+    this.world.cleaner.budgetMs = 14;
     const st = this.world.tileStats();
     const busy = st.pending + st.processing;
     sp.settle = !busy && st.loaded ? sp.settle + dt : 0;
@@ -309,7 +355,14 @@ export class Game {
       cam3.position.set(sp.x + 35, sp.baseY + 75, sp.z + 35);
       cam3.lookAt(sp.x, sp.baseY, sp.z);
       if ((sp.settle >= SETTLE_TIME && sp.t > 0.6) || sp.t > 20) {
-        const h = this.world.sampleHeight(sp.x, sp.z);
+        // w punkcie startu bywają śmieci fotogrametrii (zgniecione drzewa, auta) – wybierz
+        // najbliższe miejsce na drodze, gdzie nawierzchnia jest równa i najniżej
+        const clean = this.findCleanSpot(sp.x, sp.z, sp.heading);
+        if (clean) {
+          sp.x = clean.x;
+          sp.z = clean.z;
+        }
+        const h = clean?.h ?? this.world.sampleHeight(sp.x, sp.z);
         if (h === null && sp.t < 20) return;
         this.car.teleport(sp.x, (h ?? sp.baseY) + 0.05, sp.z, sp.heading);
         this.cam.reset();
@@ -345,14 +398,54 @@ export class Game {
     } else {
       // etap 2: docelowy widok zza auta – asfalt pod kołami w pełnej ostrości
       this.cam.update(dt, this.car, this.time);
-      if ((sp.settle >= SETTLE_TIME && sp.t > 0.5) || sp.t > 12) {
+      const cleaning = this.world.cleaner.pending > 4 && sp.t < 10;
+      if ((sp.settle >= SETTLE_TIME && sp.t > 0.5 && !cleaning) || sp.t > 12) {
         this.spawn = null;
-        hud.set({ spawn: { active: false, progress: 1, tiles: st.ready, pending: 0, msg: "" } });
-        if (this.race && this.race.start === 0) this.race.countdownEnd = this.time + 3.5;
-        else this.car.frozen = false;
+        this.world.cleaner.budgetMs = 2.5;
+        hud.set({ spawn: { active: false, progress: 1, tiles: st.ready, pending: 0, msg: "" }, intro: true });
+        this.startIntro();
         for (const m of [this.marker, ...this.raceMarkers]) if (!m.refined) this.world.refineMarker(m);
       }
     }
+  }
+
+  /**
+   * Szuka równej, niezaśmieconej nawierzchni w pobliżu punktu startu (do ~30 m wzdłuż kierunku,
+   * ±3,6 m w bok). Zwraca null, gdy pierwotny punkt jest dobry (albo brak danych wysokości).
+   */
+  private findCleanSpot(x: number, z: number, heading: number): { x: number; z: number; h: number } | null {
+    const fx = Math.sin(heading), fz = -Math.cos(heading);
+    const rx = Math.cos(heading), rz = Math.sin(heading);
+    const probe = (cx: number, cz: number) => {
+      const hs: number[] = [];
+      for (const [a, b] of [[0, 0], [1.2, 0], [-1.2, 0], [0, 2.2], [0, -2.2]]) {
+        const h = this.world.sampleHeight(cx + rx * a + fx * b, cz + rz * a + fz * b);
+        if (h === null) return null;
+        hs.push(h);
+      }
+      return { h: hs[0], rough: Math.max(...hs) - Math.min(...hs) };
+    };
+    const base = probe(x, z);
+    if (!base) return null;
+    if (base.rough < 0.25) return null;
+    const cands: { x: number; z: number; h: number; rough: number; cost: number }[] = [];
+    for (const along of [0, 6, 12, 18, 24, 30, -6]) {
+      for (const lat of [0, -1.8, 1.8, -3.6, 3.6]) {
+        const cx = x + fx * along + rx * lat, cz = z + fz * along + rz * lat;
+        const pr = along === 0 && lat === 0 ? base : probe(cx, cz);
+        if (pr) cands.push({ x: cx, z: cz, h: pr.h, rough: pr.rough, cost: Math.abs(along) * 0.03 + Math.abs(lat) * 0.08 });
+      }
+    }
+    const minH = Math.min(...cands.map((c) => c.h));
+    let best = cands[0], bs = Infinity;
+    for (const c of cands) {
+      const sc = c.rough * 3 + (c.h - minH) * 1.5 + c.cost;
+      if (sc < bs) {
+        bs = sc;
+        best = c;
+      }
+    }
+    return best;
   }
 
   /**
@@ -448,15 +541,41 @@ export class Game {
     }
   }
 
+  /** kierunek pierwszych ~30 m trasy z punktu (x, z) do celu */
+  private routeDirFrom(x: number, z: number, tx: number, tz: number): { dx: number; dz: number } | null {
+    const net = this.network;
+    const a = net.nearestNode(x, z), b = net.nearestNode(tx, tz);
+    if (a < 0 || b < 0 || a === b) return null;
+    const path = net.route(a, b);
+    if (!path || path.length < 2) return null;
+    let k = 0, d = 0;
+    while (k < path.length - 1 && d < 30) {
+      d += Math.hypot(net.nx[path[k + 1]] - net.nx[path[k]], net.nz[path[k + 1]] - net.nz[path[k]]);
+      k++;
+    }
+    const dx = net.nx[path[k]] - x, dz = net.nz[path[k]] - z;
+    const l = Math.hypot(dx, dz);
+    return l > 1 ? { dx: dx / l, dz: dz / l } : null;
+  }
+
   resetCar() {
     if (this.spawn) return;
     const p = this.car.position;
     const f = this.car.forward();
     const hit = this.network.nearestSegment(p.x, p.z, 400, f.x, f.z, (w) => w.cls <= 6);
     if (!hit) return;
-    const sign = hit.dx * f.x + hit.dz * f.z >= 0 ? 1 : -1;
-    let dx = hit.dx * sign, dz = hit.dz * sign;
-    if (hit.way.oneway === 1 && sign < 0) { dx = -dx; dz = -dz; }
+    // preferowany kierunek: wzdłuż trasy do celu / punktu kontrolnego, inaczej tak jak stało auto
+    let px = f.x, pz = f.z;
+    const goal = this.race ? this.race.points[this.race.idx] : this.target;
+    if (goal) {
+      const dir = this.routeDirFrom(hit.px, hit.pz, goal.x, goal.z);
+      if (dir) { px = dir.dx; pz = dir.dz; }
+    }
+    let sign = hit.dx * px + hit.dz * pz >= 0 ? 1 : -1;
+    // jednokierunkowa: zawsze zgodnie z ruchem (oneway -1 = pod prąd linii OSM)
+    if (hit.way.oneway === 1) sign = 1;
+    if (hit.way.oneway === -1) sign = -1;
+    const dx = hit.dx * sign, dz = hit.dz * sign;
     const off = hit.way.oneway ? 0 : 1.8;
     const x = hit.px - dz * off, z = hit.pz + dx * off;
     const h = this.world.groundHeight(x, z, p.y + 40, 120) ?? this.world.sampleHeight(x, z) ?? p.y;
@@ -589,38 +708,122 @@ export class Game {
     const poi = LUBLIN_POIS.find((p) => p.id === r.to) ?? LUBLIN_POIS[0];
     const pw = poiWorld(poi);
     const endNode = net.nearestNode(pw.x, pw.z);
-    const path = net.route(startNode, endNode) ?? [startNode, endNode];
-    const points: { x: number; z: number }[] = [];
+    let path = net.route(startNode, endNode) ?? [startNode, endNode];
+    // trasa zaczynająca się od zawracania (start na „złej” jezdni dwujezdniowej ulicy):
+    // start przenoszony za nawrotkę – auto od razu stoi przodem do trasy
+    {
+      const segDir = (i: number) => Math.atan2(net.nx[path[i + 1]] - net.nx[path[i]], -(net.nz[path[i + 1]] - net.nz[path[i]]));
+      let acc = 0, cut = -1;
+      const d0 = path.length > 1 ? segDir(0) : 0;
+      for (let i = 0; i < path.length - 2 && acc < 400; i++) {
+        acc += Math.hypot(net.nx[path[i + 1]] - net.nx[path[i]], net.nz[path[i + 1]] - net.nz[path[i]]);
+        let dd = Math.abs(segDir(i + 1) - d0) % (2 * Math.PI);
+        if (dd > Math.PI) dd = 2 * Math.PI - dd;
+        if (dd > (130 * Math.PI) / 180) {
+          cut = i + 1;
+          break;
+        }
+      }
+      if (cut > 0) {
+        // kawałek za nawrotką (~25 m), żeby nie stać na skrzyżowaniu
+        let j = cut, d = 0;
+        while (j < path.length - 2 && d < 25) {
+          d += Math.hypot(net.nx[path[j + 1]] - net.nx[path[j]], net.nz[path[j + 1]] - net.nz[path[j]]);
+          j++;
+        }
+        path = path.slice(j);
+      }
+    }
+    // kierunek trasy w węźle i: od punktu ~15 m przed do ~15 m za (stabilny także na krótkich odcinkach)
+    const dirAt = (i: number) => {
+      const along = (k: number, step: number) => {
+        let j = k, d = 0;
+        while (j + step >= 0 && j + step < path.length && d < 15) {
+          d += Math.hypot(net.nx[path[j + step]] - net.nx[path[j]], net.nz[path[j + step]] - net.nz[path[j]]);
+          j += step;
+        }
+        return path[j];
+      };
+      const a = along(i, -1), b = along(i, 1);
+      let dx = net.nx[b] - net.nx[a], dz = net.nz[b] - net.nz[a];
+      const l = Math.hypot(dx, dz) || 1;
+      dx /= l;
+      dz /= l;
+      return { dx, dz };
+    };
+    const points: RacePoint[] = [];
     let acc = 0;
-    for (let i = 1; i < path.length; i++) {
+    for (let i = 1; i < path.length - 1; i++) {
       const a = path[i - 1], b = path[i];
       acc += Math.hypot(net.nx[b] - net.nx[a], net.nz[b] - net.nz[a]);
       if (acc > 450 && Math.hypot(net.nx[b] - pw.x, net.nz[b] - pw.z) > 250) {
-        points.push({ x: net.nx[b], z: net.nz[b] });
+        points.push({ x: net.nx[b], z: net.nz[b], ...dirAt(i) });
         acc = 0;
       }
     }
-    points.push({ x: net.nx[endNode], z: net.nz[endNode] });
-    const n0 = path[0], n1 = path[Math.min(path.length - 1, 3)];
-    let dx = net.nx[n1] - net.nx[n0], dz = net.nz[n1] - net.nz[n0];
+    points.push({ x: net.nx[endNode], z: net.nz[endNode], ...dirAt(path.length - 1) });
+    // start: kierunek pierwszych ~40 m trasy, auto na prawym pasie (na dwukierunkowej)
+    const n0 = path[0];
+    let k = 0, dist = 0;
+    while (k < path.length - 1 && dist < 40) {
+      dist += Math.hypot(net.nx[path[k + 1]] - net.nx[path[k]], net.nz[path[k + 1]] - net.nz[path[k]]);
+      k++;
+    }
+    let dx = net.nx[path[k]] - net.nx[n0], dz = net.nz[path[k]] - net.nz[n0];
     const l = Math.hypot(dx, dz) || 1;
     dx /= l;
     dz /= l;
+    const off = net.wayOfNode(n0)?.oneway ? 0 : 1.8;
     this.setTarget(null);
-    this.spawnAt(net.nx[n0], net.nz[n0], Math.atan2(dx, -dz), `Wyścig: ${r.name}`);
+    this.spawnAt(net.nx[n0] - dz * off, net.nz[n0] + dx * off, Math.atan2(dx, -dz), `Wyścig: ${r.name}`);
 
     points.forEach((p, i) => {
       const last = i === points.length - 1;
-      const m = this.world.createMarker(last ? "#ff3b6b" : "#22d3ee", last ? 12 : CHECKPOINT_RADIUS - 2);
+      const m = this.world.createMarker(last ? "#ff3b6b" : "#22d3ee", last ? 12 : CHECKPOINT_RADIUS - 2, { dx: p.dx, dz: p.dz, half: GATE_HALF });
       m.setPosition(p.x, p.z, this.car.position.y);
       m.setVisible(i === 0 || last);
       this.raceMarkers.push(m);
     });
-    this.race = { route: r, points, idx: 0, start: 0, countdownEnd: Infinity };
+    const pathXY = new Float64Array(path.length * 2);
+    path.forEach((n, i) => {
+      pathXY[i * 2] = net.nx[n];
+      pathXY[i * 2 + 1] = net.nz[n];
+    });
+    this.race = { route: r, points, idx: 0, start: 0, countdownEnd: Infinity, path: pathXY, pathIdx: 0, wrongT: 0 };
     this.target = { name: points.length > 1 ? `Punkt kontrolny 1/${points.length}` : poi.name, x: points[0].x, z: points[0].z, kind: "race" };
     this.route = null;
     hud.setRace({ active: true, countdown: 3, elapsed: 0, checkpoint: 0, total: points.length, routeName: r.name, finished: null });
     hud.set({ targetName: this.target.name, targetKind: "race", mode: "race" });
+  }
+
+  /** jazda pod prąd względem trasy wyścigu → „Zawróć!” (po ~1 s, z histerezą) */
+  private checkWrongWay(r: RaceRun) {
+    const P = r.path, n = P.length / 2;
+    if (n < 2) return;
+    const p = this.car.position;
+    // najbliższy odcinek trasy w oknie wokół ostatniej pozycji (trasa może się krzyżować)
+    let best = r.pathIdx, bd = Infinity;
+    for (let i = Math.max(0, r.pathIdx - 15); i < Math.min(n - 1, r.pathIdx + 60); i++) {
+      const ax = P[i * 2], az = P[i * 2 + 1], bx = P[i * 2 + 2], bz = P[i * 2 + 3];
+      const dx = bx - ax, dz = bz - az, l2 = dx * dx + dz * dz || 1;
+      const t = Math.max(0, Math.min(1, ((p.x - ax) * dx + (p.z - az) * dz) / l2));
+      const d = Math.hypot(p.x - (ax + dx * t), p.z - (az + dz * t));
+      if (d < bd) {
+        bd = d;
+        best = i;
+      }
+    }
+    r.pathIdx = best;
+    const dx = P[best * 2 + 2] - P[best * 2], dz = P[best * 2 + 3] - P[best * 2 + 1];
+    const l = Math.hypot(dx, dz) || 1;
+    const v = this.car.velocity;
+    const sp = Math.hypot(v.x, v.z);
+    const dt = 1 / 60;
+    let wrong = false;
+    if (bd < 40 && sp > 3) wrong = (v.x * dx + v.z * dz) / (sp * l) < -0.45;
+    r.wrongT = wrong ? r.wrongT + dt : Math.max(0, r.wrongT - dt * 2);
+    const show = r.wrongT > 1;
+    if (show !== hud.get().wrongWay) hud.set({ wrongWay: show });
   }
 
   private clearRace() {
@@ -631,6 +834,7 @@ export class Game {
       this.setTarget(null);
     }
     hud.setRace({ active: false, countdown: 0, finished: null });
+    if (hud.get().wrongWay) hud.set({ wrongWay: false });
   }
 
   exitRace() {
@@ -662,9 +866,13 @@ export class Game {
       hud.toast("START!");
     }
     const elapsed = this.time - r.start;
+    this.checkWrongWay(r);
     const cp = r.points[r.idx];
     const p = this.car.position;
-    if (Math.hypot(cp.x - p.x, cp.z - p.z) < CHECKPOINT_RADIUS + 2) {
+    // brama w poprzek drogi: wystarczy przejechać w jej szerokości (oba pasy / obie jezdnie)
+    const vx = p.x - cp.x, vz = p.z - cp.z;
+    const along = vx * cp.dx + vz * cp.dz, lateral = -vx * cp.dz + vz * cp.dx;
+    if ((Math.abs(lateral) < GATE_HALF + 2 && Math.abs(along) < 8) || Math.hypot(vx, vz) < CHECKPOINT_RADIUS) {
       this.raceMarkers[r.idx].setVisible(false);
       r.idx++;
       if (r.idx >= r.points.length) {
@@ -673,6 +881,7 @@ export class Game {
         for (const m of this.raceMarkers) this.world.removeMarker(m);
         this.raceMarkers = [];
         this.race = null;
+        hud.set({ wrongWay: false });
         this.setTarget(null);
         this.car.frozen = true;
         return;
@@ -693,9 +902,12 @@ export class Game {
   applySettings(s: Settings) {
     this.world.setQuality(s.quality);
     this.world.setFinish(s.sharpen !== false);
+    this.world.setMsaa(s.msaa ?? 2);
     if (this.cam) this.cam.sensitivity = s.sensitivity;
     this.audio.setEnabled(s.sound);
     this.audio.setVolume(s.volume);
+    this.radio.setEnabled(s.sound);
+    this.radio.setVolume(s.radioVolume ?? 0.55);
     // zmiana lakieru = ponowny eksport modelu do glTF
     if (this.carModel && this.carModel.paintColor !== s.carColor && !this.colorBuild) {
       this.colorBuild = this.world.buildCar(s.carColor).then((m) => {
@@ -709,26 +921,59 @@ export class Game {
   }
 
   // ------------------------------------------------------------------ loop
-  private loop = () => {
+  private dtAvg = 1 / 60;
+  private dtDebt = 0;
+
+  /**
+   * Wygładzony krok czasu: czasy klatek wahają się (doczytywanie kafelków), a przy dużej
+   * prędkości surowy krok dawał nierówny ruch – raz 1 m, raz 2 m na klatkę („skakanie”).
+   * Symulacja dostaje średni krok, a różnica względem prawdziwego czasu jest spłacana
+   * stopniowo (gra nie zwalnia ani nie przyspiesza).
+   */
+  private smoothDt(raw: number) {
+    if (raw > 0.25) {
+      // długa przerwa (karta w tle, zacięcie) – bez nadrabiania
+      this.dtAvg = 1 / 60;
+      this.dtDebt = 0;
+      return 1 / 60;
+    }
+    this.dtAvg += (raw - this.dtAvg) * 0.1;
+    this.dtDebt += raw - this.dtAvg;
+    const pay = this.dtDebt * 0.08;
+    this.dtDebt -= pay;
+    return Math.min(0.05, Math.max(0.002, this.dtAvg + pay));
+  }
+  private loop = (ts?: number) => {
     if (this.disposed || !this.car) return;
     this.raf = requestAnimationFrame(this.loop);
-    const now = performance.now();
-    const dt = Math.min(0.05, (now - this.last) / 1000);
+    // znacznik klatki z requestAnimationFrame (równy, zsynchronizowany z odświeżaniem ekranu)
+    const now = ts ?? performance.now();
+    const raw = Math.max(0, (now - this.last) / 1000);
     this.last = now;
+    const dt = this.smoothDt(raw);
     this.time += dt;
     const st = hud.get();
+    // radio gra tylko w trakcie jazdy (mapa, menu, ekran startu – płynne wyciszenie)
+    this.radio.setPaused(st.phase !== "playing" || st.mapOpen || !!this.spawn);
+    this.radio.update(dt);
 
     if (st.phase === "playing") {
       if (this.spawn) {
         this.updateSpawn(dt);
         this.car.update(dt, NEUTRAL);
+      } else if (this.intro) {
+        this.car.update(dt, NEUTRAL);
+        this.updateIntro(dt);
       } else if (!st.mapOpen) {
         const c = this.readControls();
         if (st.panel === "settings") {
           c.throttle = c.brake = c.steer = 0;
           c.nitro = false;
         }
+        // czyszczenie latających brył czeka przy szybkiej jeździe (pojedynczy kafelek to do ~17 ms)
+        if (!this.spawn) this.world.cleaner.budgetMs = this.car.telemetry.speedKmh > 60 ? 0 : 2.5;
         this.car.update(dt, c);
+        this.updateBlinker(dt, c.steer);
         this.keepInPlayArea();
         this.emitSmoke(dt, c);
         this.updateRace();
@@ -748,7 +993,9 @@ export class Game {
         } else this.trimRoute();
         this.updateInfo(dt);
       }
-      // (mapa otwarta = gra wstrzymana)
+      // (mapa otwarta = gra wstrzymana – dźwięk płynnie wyciszony)
+      // (ekran wczytywania miejsca startu – silnik słychać dopiero po załadowaniu)
+      this.audio.setPaused(st.mapOpen || !!this.spawn);
       this.audio.update(this.car.telemetry);
       if (!st.mapOpen) this.world.smoke?.update(dt);
     } else {
@@ -776,6 +1023,89 @@ export class Game {
     this.world.applyCamera();
     this.world.render();
   };
+
+  // ------------------------------------------------------------ przelot wejściowy
+  private startIntro() {
+    // docelowa pozycja: zwykła kamera zza auta (ta, którą widać po zakończeniu przelotu)
+    this.cam.reset();
+    this.cam.update(1 / 60, this.car, this.time);
+    const p = this.car.position, c = this.world.camera3.position;
+    const aEnd = Math.atan2(c.z - p.z, c.x - p.x);
+    this.intro = { t: 0, dur: 3.6, aStart: aEnd + 2.5, aEnd, rEnd: Math.hypot(c.x - p.x, c.z - p.z), hEnd: c.y - p.y };
+  }
+
+  private finishIntro() {
+    this.intro = null;
+    hud.set({ intro: false });
+    if (this.race && this.race.start === 0) this.race.countdownEnd = this.time + 3.5;
+    else this.car.frozen = false;
+  }
+
+  private updateIntro(dt: number) {
+    const it = this.intro!;
+    it.t += dt;
+    const u = Math.min(1, it.t / it.dur);
+    const e = u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2; // ease-in-out
+    const p = this.car.position;
+    const a = it.aStart + (it.aEnd - it.aStart) * e;
+    const r = 38 + (it.rEnd - 38) * e;
+    const h = 30 + (it.hEnd - 30) * Math.pow(e, 1.4);
+    const cam3 = this.world.camera3;
+    cam3.position.set(p.x + Math.cos(a) * r, p.y + h, p.z + Math.sin(a) * r);
+    cam3.lookAt(p.x, p.y + 0.9, p.z);
+    // ostatnie 20%: płynne przejście w obraz z kamery pościgowej (ta sama pozycja i kąt)
+    if (u > 0.8) {
+      this.introQ.copy(cam3.quaternion);
+      const pos = cam3.position.clone();
+      this.cam.update(dt, this.car, this.time);
+      const k = (u - 0.8) / 0.2;
+      cam3.position.lerpVectors(pos, cam3.position, k);
+      cam3.quaternion.slerpQuaternions(this.introQ, cam3.quaternion, k);
+    }
+    cam3.updateMatrixWorld();
+    if (u >= 1) this.finishIntro();
+  }
+
+  /** pominięcie przelotu (dowolny klawisz jazdy / Enter / Spacja) */
+  private skipIntro() {
+    if (this.intro && this.intro.t > 0.3) this.finishIntro();
+  }
+
+  // ------------------------------------------------------------ kierunkowskazy
+  private blinker = 0; // -1 lewy, 0 wył., 1 prawy
+  private blinkT = 0;
+  private blinkLit = false;
+  private blinkTurn = 0; // ile czasu skręcano w stronę kierunkowskazu (auto-wyłączanie)
+
+  setBlinker(dir: number) {
+    this.blinker = dir;
+    this.blinkT = 0;
+    this.blinkTurn = 0;
+    this.blinkLit = false;
+    this.applyBlink();
+    if (dir !== 0) this.updateBlinker(0, 0);
+  }
+
+  private applyBlink() {
+    const lit = this.blinkLit;
+    this.car.model.setBlinkers(lit && this.blinker === -1, lit && this.blinker === 1);
+    this.car.telemetry.blink = this.blinker;
+    this.car.telemetry.blinkLit = lit;
+  }
+
+  /** miganie ~85/min z tykaniem; po skręcie w tę stronę i wyprostowaniu kół wyłącza się sam */
+  private updateBlinker(dt: number, steer: number) {
+    if (this.blinker === 0) return;
+    this.blinkT += dt;
+    const lit = this.blinkT % 0.7 < 0.36;
+    if (lit !== this.blinkLit) {
+      this.blinkLit = lit;
+      this.audio.blinkerClick(lit);
+      this.applyBlink();
+    }
+    if (this.car.telemetry.speedKmh > 5 && Math.sign(steer) === this.blinker) this.blinkTurn += dt;
+    else if (this.blinkTurn > 0.7 && steer === 0) this.setBlinker(0);
+  }
 
   /** kłęby dymu spod tylnych kół przy poślizgu i paleniu gumy */
   private emitSmoke(dt: number, c: { throttle: number; handbrake: boolean }) {
@@ -1038,6 +1368,7 @@ export class Game {
     window.removeEventListener("keyup", this.onKeyUp);
     window.removeEventListener("blur", this.onBlur);
     this.audio.dispose();
+    this.radio.dispose();
     this.world.dispose();
   }
 }

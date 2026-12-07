@@ -115,6 +115,68 @@ export function Speedometer({ game }: { game: Game | null }) {
       g.fillStyle = "rgba(238,241,245,0.4)";
       g.fillText(t.manual ? "MANUAL" : "AUTO", cx, gy + 24 * s);
 
+      // kierunkowskazy: strzałki po bokach napisu AUTO/MANUAL (niżej – nie zachodzą na skalę „300”)
+      for (const dir of [-1, 1]) {
+        const active = t.blink === dir;
+        const ax = cx + dir * 36 * s, ay = gy + 24 * s;
+        g.beginPath();
+        g.moveTo(ax + dir * 9 * s, ay);
+        g.lineTo(ax - dir * 2 * s, ay - 8 * s);
+        g.lineTo(ax - dir * 2 * s, ay - 3.5 * s);
+        g.lineTo(ax - dir * 9 * s, ay - 3.5 * s);
+        g.lineTo(ax - dir * 9 * s, ay + 3.5 * s);
+        g.lineTo(ax - dir * 2 * s, ay + 3.5 * s);
+        g.lineTo(ax - dir * 2 * s, ay + 8 * s);
+        g.closePath();
+        g.fillStyle = active && t.blinkLit ? "#3ddc6a" : "rgba(238,241,245,0.12)";
+        g.fill();
+      }
+
+      // kontrolki po bokach liczby prędkości: ręczny (lewo) i brak trakcji (prawo, miga w poślizgu).
+      // Wolna strefa między liczbą „300” (±38) a etykietami skali „50”/„250” (±61) – ikony ~15 px.
+      const iy = cy - 6 * s;
+      const drawIcon = (ix: number, col: string, paint: () => void) => {
+        g.save();
+        g.translate(ix, iy);
+        g.scale(s * 0.8, s * 0.8);
+        g.strokeStyle = col;
+        g.fillStyle = col;
+        paint();
+        g.restore();
+      };
+      drawIcon(cx - 48 * s, t.handbrake ? "#ff4d4d" : "rgba(238,241,245,0.12)", () => {
+        g.lineWidth = 1.6;
+        g.beginPath();
+        g.arc(0, 0, 6.5, 0, Math.PI * 2);
+        g.stroke();
+        for (const d of [-1, 1]) {
+          g.beginPath();
+          g.arc(0, 0, 9.5, d < 0 ? Math.PI * 0.72 : -Math.PI * 0.28, d < 0 ? Math.PI * 1.28 : Math.PI * 0.28);
+          g.stroke();
+        }
+        g.font = `700 9px ${font}`;
+        g.textAlign = "center";
+        g.fillText("P", 0, 0.5);
+      });
+      const tlLit = t.tractionLoss && Math.floor(performance.now() / 160) % 2 === 0;
+      drawIcon(cx + 48 * s, tlLit ? "#f2b632" : "rgba(238,241,245,0.12)", () => {
+        // auto od tyłu: nadwozie + koła, pod nim ślady poślizgu
+        g.lineWidth = 1.5;
+        g.beginPath();
+        g.roundRect(-6, -8.5, 12, 7, 2);
+        g.fill();
+        g.fillRect(-6.5, -2, 2.5, 2.5);
+        g.fillRect(4, -2, 2.5, 2.5);
+        for (const d of [-1, 1]) {
+          const x0 = d * 4.5;
+          g.beginPath();
+          g.moveTo(x0, 2);
+          g.bezierCurveTo(x0 - 3, 4, x0 + 3, 6, x0, 8.5);
+          g.stroke();
+        }
+      });
+      g.textAlign = "center";
+
       // obrotomierz
       const barW = 176 * s, barX = cx - barW / 2, barY = H - 22 * s, bars = 28;
       const rk = Math.min(1, rpmShown / (REDLINE + 200));

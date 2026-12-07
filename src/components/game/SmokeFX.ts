@@ -40,6 +40,7 @@ export class SmokeFX {
   private next = 0;
   private acc = 0;
   private color: CesiumNS.Color;
+  private scratchPos: CesiumNS.Cartesian3;
 
   constructor(
     private C: CesiumModule,
@@ -48,10 +49,14 @@ export class SmokeFX {
   ) {
     this.coll = scene.primitives.add(new C.BillboardCollection({ scene })) as CesiumNS.BillboardCollection;
     this.color = new C.Color(0.93, 0.93, 0.92, 0);
+    this.scratchPos = new C.Cartesian3();
     const img = smokeTexture();
+    // pozycja startowa w środku mapy (nie w środku Ziemi): Cesium liczy obszar kolekcji ze
+    // wszystkich billboardów, także ukrytych – punkt (0,0,0) dawał kulę o promieniu ~3000 km
+    const home = toCartesian(0, 200, 0);
     for (let i = 0; i < MAX; i++) {
       const b = this.coll.add({
-        position: new C.Cartesian3(0, 0, 0),
+        position: home,
         image: img,
         sizeInMeters: true,
         width: 1,
@@ -86,7 +91,6 @@ export class SmokeFX {
   }
 
   update(dt: number) {
-    const C = this.C;
     for (const p of this.parts) {
       if (!p.alive) continue;
       p.age += dt;
@@ -106,9 +110,12 @@ export class SmokeFX {
       const s = p.size * (1 + t * 2.3);
       p.b.width = s;
       p.b.height = s;
-      p.b.position = this.toCartesian(p.x, p.y, p.z, p.b.position);
+      // uwaga: getter billboardu zwraca jego wewnętrzny obiekt – zapis do niego i przypisanie
+      // tego samego obiektu Cesium uznaje za „bez zmian” i nie aktualizuje GPU (dym był niewidoczny).
+      // Dlatego osobny obiekt pomocniczy, kopiowany przez setter.
+      p.b.position = this.toCartesian(p.x, p.y, p.z, this.scratchPos);
       this.color.alpha = 0.32 * Math.pow(1 - t, 1.6) * Math.min(1, p.age * 6);
-      p.b.color = C.Color.clone(this.color, p.b.color);
+      p.b.color = this.color;
     }
   }
 

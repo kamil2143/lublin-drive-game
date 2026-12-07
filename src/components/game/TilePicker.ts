@@ -33,6 +33,11 @@ export class TilePicker {
 
   constructor(private C: CesiumModule) {}
 
+  /** kafelek zmieniony (np. usunięte latające bryły) – zbuduj trójkąty od nowa przy następnym zapytaniu */
+  invalidate(content: object) {
+    this.cache.delete(content);
+  }
+
   newFrame() {
     this.budgetLeft = this.buildBudgetMs;
   }

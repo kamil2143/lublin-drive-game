@@ -1,0 +1,19 @@
+{
+  "stations": [
+    {
+      "name": "Radio Centrum",
+      "stream": "https://stream12.hosterion.pl/stream/akademickieradiocentrum",
+      "site": "https://centrum.fm/"
+    },
+    {
+      "name": "Eska Lublin",
+      "stream": "https://ic2.smcdn.pl/2130-1.mp3",
+      "site": "https://www.eska.pl/"
+    },
+    {
+      "name": "Radio Plus Lublin",
+      "stream": "https://waw.ic.smcdn.pl/4130-1.aac",
+      "site": "https://www.radioplus.pl/lublin/"
+    }
+  ]
+}

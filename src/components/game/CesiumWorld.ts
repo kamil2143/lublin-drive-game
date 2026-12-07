@@ -18,6 +18,8 @@ import { latLonToWorld, worldToLatLon } from "@/lib/geo/coords";
 import { createCarModel, createHoodModel, type CarModel } from "./CarModel";
 import type { Surface } from "./CarController";
 import { TilePicker } from "./TilePicker";
+import { FloaterCleaner } from "./FloaterCleaner";
+import { ROAD_WIDTH, type RoadNetwork } from "@/lib/geo/network";
 import { SmokeFX } from "./SmokeFX";
 
 export type Quality = "low" | "medium" | "high";
@@ -75,6 +77,12 @@ function upgradeTextureFiltering(C: CesiumModule) {
   util.__lublin = true;
 }
 
+type PickTile = {
+  content?: { pick?: (r: CesiumNS.Ray, fs: unknown, res?: CesiumNS.Cartesian3) => CesiumNS.Cartesian3 | undefined };
+  contentBoundingVolume: { boundingSphere: CesiumNS.BoundingSphere };
+  contentReady?: boolean;
+};
+
 type TileLike = {
   _contentState: number;
   _content: unknown;
@@ -85,10 +93,33 @@ type TileLike = {
 };
 
 /**
+ * Filtrowanie anizotropowe tekstur fotogrametrii. Cesium bierze anizotropię z samplera glTF
+ * (domyślnie 1× = wyłączona), więc jezdnia oglądana pod kątem (z auta, z lotu ptaka) rozmywa się
+ * do niskich mipmap – pasy i przejścia tracą ostrość. 16× przywraca ostrość tekstur pod kątem.
+ */
+function patchAnisotropy(gl: WebGL2RenderingContext | WebGLRenderingContext) {
+  const ext = gl.getExtension("EXT_texture_filter_anisotropic");
+  const g = gl as typeof gl & { __aniso?: boolean };
+  if (!ext || g.__aniso) return;
+  g.__aniso = true;
+  const max = Math.min(ANISOTROPY, gl.getParameter(ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT) as number);
+  const orig = gl.texParameteri.bind(gl);
+  let lastMin = 0;
+  // Cesium ustawia filtr pomniejszania, a zaraz potem anizotropię z samplera (1×) – podmieniamy ją dla mipmap
+  gl.texParameteri = (target: number, pname: number, param: number) => {
+    if (pname === gl.TEXTURE_MIN_FILTER) lastMin = param;
+    else if (pname === ext.TEXTURE_MAX_ANISOTROPY_EXT && lastMin >= gl.NEAREST_MIPMAP_NEAREST && lastMin <= gl.LINEAR_MIPMAP_LINEAR) param = Math.max(param, max);
+    orig(target, pname, param);
+  };
+}
+const ANISOTROPY = 16;
+
+/**
  * Kafelki, których Google nie udostępnia (404), zamieniamy na puste. Bez tego Cesium (odświeżanie REPLACE)
  * nie wyostrza całego rodzica, gdy brakuje choćby jednego dziecka – rozległa okolica zostaje w zgrubnej
  * wersji ("piramidy" bez tekstur), choć dokładne kafelki obok są wczytane.
  */
+
 function patchFailedTiles(C: CesiumModule) {
   const Tile = (C as unknown as { Cesium3DTile?: { prototype: { requestContent?: (...a: unknown[]) => unknown; __lublin?: boolean } } }).Cesium3DTile;
   const Empty = (C as unknown as { Empty3DTileContent?: new (ts: unknown, tile: unknown) => unknown }).Empty3DTileContent;
@@ -128,8 +159,9 @@ type SceneWithRay = CesiumNS.Scene;
 // wysoka ostrość wokół gracza; poza stożkiem widzenia (foveated) kafelki są doczytywane później
 // priorytet: maksymalna ostrość tekstur fotogrametrii (niskie SSE = najdokładniejsze kafelki)
 const SSE: Record<Quality, number> = { high: 2, medium: 3, low: 4 };
-// obniżanie szczegółów tylko daleko (przy horyzoncie): ~4x mniej kafelków i wywołań rysowania, bliskie budynki bez zmian
-const DYN_DENSITY: Record<Quality, number> = { high: 0.0012, medium: 0.0016, low: 0.002 };
+// obniżanie szczegółów tylko daleko (przy horyzoncie, w mgle): ~1/3 mniej kafelków i wywołań rysowania
+// (procesor był wąskim gardłem: ~13 ms obsługi kafelków + ~10 ms rysowania na klatkę), bliskie budynki bez zmian
+const DYN_DENSITY: Record<Quality, number> = { high: 0.0022, medium: 0.0028, low: 0.0035 };
 // duży cache: przy przepełnieniu Cesium sam podnosi SSE (rozmywa tekstury) – tego unikamy
 const TILE_CACHE = 2560 * 1024 * 1024; // karta z 8 GB VRAM: dłuższa jazda bez wymuszonego rozmywania
 /** gęstość mgły: dalekie, jeszcze niewyostrzone kafelki giną w mgle (i nie są w ogóle pobierane) */
@@ -169,6 +201,8 @@ export class CesiumWorld implements Surface {
   private hpr!: CesiumNS.HeadingPitchRoll;
   private scratchMatrix!: CesiumNS.Matrix4;
   private picker!: TilePicker;
+  /** usuwanie latających artefaktów (latarnie, znaki) z siatek kafelków */
+  cleaner!: FloaterCleaner;
   smoke: SmokeFX | null = null;
   /** ustawiane przy dispose() – przerywa asynchroniczne ładowanie (React StrictMode montuje dwa razy) */
   disposed = false;
@@ -187,6 +221,12 @@ export class CesiumWorld implements Surface {
     C.RequestScheduler.requestsByServer["tile.googleapis.com:443"] = 48;
     this.hpr = new C.HeadingPitchRoll();
     this.picker = new TilePicker(C);
+    this.cleaner = new FloaterCleaner(C);
+    this.cleaner.onCleaned = (content) => this.picker.invalidate(content);
+    this.cleaner.probe = (o, d, max) => {
+      const hit = this.pickTiles(new C.Ray(o, d), max, false);
+      return hit ? C.Cartesian3.distance(o, hit) : null;
+    };
     this.scratchMatrix = new C.Matrix4();
 
     const viewer = new C.Viewer(container, {
@@ -203,18 +243,21 @@ export class CesiumWorld implements Surface {
       selectionIndicator: false,
       creditContainer,
       useDefaultRenderLoop: false,
-      msaaSamples: 1, // bez MSAA – cała moc idzie w kafelki najwyższej jakości
+      msaaSamples: 2, // wygładzanie krawędzi (zmieniane w ustawieniach przez setMsaa)
       contextOptions: { webgl: { alpha: false, powerPreference: "high-performance" } },
     });
     this.viewer = viewer;
     this.gpu = detectGpu(viewer.canvas);
     this.scene = viewer.scene as SceneWithRay;
+    patchAnisotropy((this.scene as unknown as { context: { _gl: WebGL2RenderingContext } }).context._gl);
     const scene = this.scene;
 
     // stała pora dnia – lubelskie popołudnie (słońce z południowego zachodu)
     viewer.clock.currentTime = C.JulianDate.fromIso8601("2025-06-21T13:30:00Z");
     viewer.clock.shouldAnimate = false;
     scene.screenSpaceCameraController.enableInputs = false; // kamerą steruje gra
+    // bez "odpychania" kamery od terenu Cesium (zgrubny teren globu podnosił kamerę o kilkanaście m)
+    scene.screenSpaceCameraController.enableCollisionDetection = false;
     // niebo rysuje lekki shader (addPostFx) – atmosfera wolumetryczna i gwiazdy wyłączone
     if (scene.skyAtmosphere) scene.skyAtmosphere.show = false;
     scene.backgroundColor = new C.Color(0, 1 / 255, 2 / 255, 1); // znacznik tła dla shadera nieba
@@ -291,6 +334,7 @@ export class CesiumWorld implements Surface {
         scene.primitives.add(ts);
         this.tileset = ts;
         this.watchHoles(ts);
+        ts.tileLoad.addEventListener((tile: { content?: object; geometricError?: number }) => this.cleaner.enqueue(tile.content, tile.geometricError));
         scene.globe.show = false; // teren jest w kafelkach fotogrametrii
         googleOk = true;
       } catch (e) {
@@ -377,6 +421,13 @@ export class CesiumWorld implements Surface {
       this.holeRect = h ? [Math.min(h[0], r[0]), Math.min(h[1], r[1]), Math.max(h[2], r[2]), Math.max(h[3], r[3])] : r;
       this.applyHoleFill();
     };
+  }
+
+  private inHole(latDeg: number, lonDeg: number) {
+    const h = this.holeRect;
+    if (!h || !this.scene.globe.show) return false;
+    const la = (latDeg * Math.PI) / 180, lo = (lonDeg * Math.PI) / 180;
+    return lo > h[0] && lo < h[2] && la > h[1] && la < h[3];
   }
 
   private applyHoleFill() {
@@ -496,6 +547,14 @@ export class CesiumWorld implements Surface {
     }
   }
 
+  /** wygładzanie krawędzi MSAA (1 = wył.) – tekstury ostrzy osobno filtrowanie anizotropowe */
+  setMsaa(samples: number) {
+    const s = this.scene as unknown as { msaaSamples: number; msaaSupported?: boolean };
+    if (!s || s.msaaSupported === false) return;
+    const n = [1, 2, 4].includes(samples) ? samples : 2;
+    if (s.msaaSamples !== n) s.msaaSamples = n;
+  }
+
   /** włącza/wyłącza wyostrzanie i korekcję kolorów (ustawienia) */
   setFinish(on: boolean) {
     this.finishWanted = on;
@@ -511,9 +570,6 @@ export class CesiumWorld implements Surface {
       return null;
     }
   }
-
-  /** (efekty menu usunięte – menu nie renderuje 3D) */
-  setMenuFx(_on: boolean) {}
 
   /**
    * Tryb zdjęć: maksymalna ostrość, bez obniżania szczegółów przy horyzoncie i na peryferiach,
@@ -602,14 +658,36 @@ export class CesiumWorld implements Surface {
    * Raycast po trójkątach aktualnie wybranych kafelków (bez dodatkowego przebiegu renderowania).
    * Kafelki dalsze niż maxDist od początku promienia są pomijane – kluczowe dla wydajności.
    */
+  /** kafelki wybrane w ostatnich klatkach (zapas do raycastów, gdy kafelek pod autem wypadł z kadru) */
+  private recentTiles = new Map<PickTile, number>();
+  private pickFrame = 0;
+
+  /** wołane raz na klatkę po renderze: zapamiętuje wybrane kafelki na ~2 s */
+  private rememberSelected() {
+    const ts = this.tileset as unknown as { _selectedTiles?: PickTile[] } | null;
+    const sel = ts?._selectedTiles;
+    if (!sel) return;
+    const f = ++this.pickFrame;
+    for (const t of sel) this.recentTiles.set(t, f);
+    if (f % 30 === 0)
+      for (const [t, last] of this.recentTiles) if (f - last > 120 || !t.contentReady || !t.content) this.recentTiles.delete(t);
+  }
+
   private pickTiles(ray: CesiumNS.Ray, maxDist: number, force = true): CesiumNS.Cartesian3 | null {
-    const C = this.C;
-    const ts = this.tileset as unknown as {
-      _selectedTiles: { content?: { pick?: (r: CesiumNS.Ray, fs: unknown, res?: CesiumNS.Cartesian3) => CesiumNS.Cartesian3 | undefined }; contentBoundingVolume: { boundingSphere: CesiumNS.BoundingSphere } }[];
-    } | null;
+    const ts = this.tileset as unknown as { _selectedTiles: PickTile[] } | null;
     if (!ts) return null;
-    const cands: { d: number; t: (typeof ts._selectedTiles)[number] }[] = [];
-    for (const t of ts._selectedTiles) {
+    const hit = this.pickIn(ts._selectedTiles, ray, maxDist, force);
+    if (hit || !force) return hit;
+    // zapas: kafelki z ostatnich ~2 s, które wciąż są w pamięci
+    const recent: PickTile[] = [];
+    for (const [t, last] of this.recentTiles) if (this.pickFrame - last <= 120 && t.contentReady && t.content) recent.push(t);
+    return recent.length ? this.pickIn(recent, ray, maxDist, force) : null;
+  }
+
+  private pickIn(tiles: PickTile[], ray: CesiumNS.Ray, maxDist: number, force: boolean): CesiumNS.Cartesian3 | null {
+    const C = this.C;
+    const cands: { d: number; t: PickTile }[] = [];
+    for (const t of tiles) {
       if (!t.content?.pick) continue;
       const bs = t.contentBoundingVolume.boundingSphere;
       const d = Math.max(0, C.Cartesian3.distance(bs.center, ray.origin) - bs.radius);
@@ -641,8 +719,9 @@ export class CesiumWorld implements Surface {
     const C = this.C;
     const hit = this.pickTiles(this.downRay(x, z, fromY), range);
     if (hit) return C.Cartographic.fromCartesian(hit).height;
-    if (this.scene.globe.show) {
-      const ll = worldToLatLon(x, 0, z);
+    // teren Cesium tylko tam, gdzie Google nie ma danych – gdzie indziej jest zbyt zgrubny (auto wpadało pod model)
+    const ll = worldToLatLon(x, 0, z);
+    if (this.inHole(ll.lat, ll.lon)) {
       const h = this.scene.globe.getHeight(C.Cartographic.fromDegrees(ll.lon, ll.lat));
       if (h !== undefined) return h;
     }
@@ -789,9 +868,279 @@ export class CesiumWorld implements Surface {
       bind(w.spin, "matrix");
     }
     car.body.traverse((o) => {
-      if (o.name === "brake_on" || o.name === "reverse_on" || o.name === "head_on") bind(o, "show");
+      if (["brake_on", "reverse_on", "head_on", "blink_l", "blink_r"].includes(o.name)) bind(o, "show");
     });
     return car;
+  }
+
+  // ------------------------------------------------------------ podkład jezdni pod skanem
+  /**
+   * Pod koronami drzew skan Google nie ma jezdni (korona „spływa” na ziemię, pod spodem pustka).
+   * Wzdłuż ulic wokół auta mierzymy wysokość nawierzchni (promień od spodu – pierwsza trafiona
+   * powierzchnia to asfalt), w lukach interpolujemy, i 25 cm niżej rysujemy własny asfalt:
+   * tam, gdzie skan ma drogę, podkład jest schowany; pod drzewami wypełnia dziurę.
+   */
+  private road: {
+    sx: Float32Array;
+    sz: Float32Array;
+    sh: Float32Array; // zmierzona wysokość (NaN = brak)
+    sd: Float32Array; // odległość od auta przy pomiarze (LOD)
+    tried: Float64Array;
+    hole: Uint8Array; // 1 = potwierdzona dziura: z góry coś nad jezdnią, od spodu brak nawierzchni
+    est: Float32Array; // zmierzona lub interpolowana
+    stamp: Int32Array;
+    pass: number;
+    adj: number[][];
+    edges: { a: number; b: number; w: number }[];
+    grid: Map<number, number[]>;
+    nextAt: number;
+    prim: CesiumNS.Primitive | null;
+  } | null = null;
+
+  private static readonly UNDERLAY_R = 120;
+
+  setRoadNetwork(net: RoadNetwork) {
+    const xs: number[] = [], zs: number[] = [];
+    const nodeSample = new Map<number, number>();
+    const adj: number[][] = [];
+    const edges: { a: number; b: number; w: number }[] = [];
+    const add = (x: number, z: number) => {
+      xs.push(x);
+      zs.push(z);
+      adj.push([]);
+      return xs.length - 1;
+    };
+    const ofNode = (n: number) => {
+      let i = nodeSample.get(n);
+      if (i === undefined) nodeSample.set(n, (i = add(net.nx[n], net.nz[n])));
+      return i;
+    };
+    const link = (p: number, q: number, w: number) => {
+      adj[p].push(q);
+      adj[q].push(p);
+      edges.push({ a: p, b: q, w });
+    };
+    for (const w of net.ways) {
+      const width = ROAD_WIDTH[w.cls] ?? 6;
+      let prev = -1;
+      w.nodes.forEach((n, i) => {
+        const cur = ofNode(n);
+        if (i > 0) {
+          const x0 = net.nx[w.nodes[i - 1]], z0 = net.nz[w.nodes[i - 1]];
+          const k = Math.ceil(Math.hypot(net.nx[n] - x0, net.nz[n] - z0) / 10);
+          let p = prev;
+          for (let j = 1; j < k; j++) {
+            const m = add(x0 + ((net.nx[n] - x0) * j) / k, z0 + ((net.nz[n] - z0) * j) / k);
+            link(p, m, width);
+            p = m;
+          }
+          link(p, cur, width);
+        }
+        prev = cur;
+      });
+    }
+    const N = xs.length;
+    const grid = new Map<number, number[]>();
+    for (let i = 0; i < N; i++) {
+      const key = Math.floor(xs[i] / 50) * 100000 + Math.floor(zs[i] / 50);
+      let l = grid.get(key);
+      if (!l) grid.set(key, (l = []));
+      l.push(i);
+    }
+    this.road = {
+      sx: Float32Array.from(xs),
+      sz: Float32Array.from(zs),
+      sh: new Float32Array(N).fill(NaN),
+      sd: new Float32Array(N),
+      tried: new Float64Array(N),
+      hole: new Uint8Array(N),
+      est: new Float32Array(N),
+      stamp: new Int32Array(N),
+      pass: 0,
+      adj,
+      edges,
+      grid,
+      nextAt: 0,
+      prim: null,
+    };
+  }
+
+  private nearSamples(x: number, z: number, rad: number, fn: (i: number) => void) {
+    const rd = this.road!;
+    for (let gx = Math.floor((x - rad) / 50); gx <= Math.floor((x + rad) / 50); gx++)
+      for (let gz = Math.floor((z - rad) / 50); gz <= Math.floor((z + rad) / 50); gz++) for (const i of rd.grid.get(gx * 100000 + gz) ?? []) fn(i);
+  }
+
+  /** wysokość nawierzchni: promień od spodu, start poniżej spodziewanej jezdni */
+  private roadSurfaceAt(x: number, z: number, guess: number, win: number): number | null {
+    const C = this.C;
+    const origin = this.toCartesian(x, guess - win, z);
+    const dir = C.Ellipsoid.WGS84.geodeticSurfaceNormal(origin, new C.Cartesian3());
+    const hit = this.pickTiles(new C.Ray(origin, dir), win * 2, false);
+    if (!hit) return null;
+    const h = C.Cartographic.fromCartesian(hit).height;
+    return h <= guess + win ? h : null;
+  }
+
+  /** wysokość jezdni z podkładu (zmierzona lub interpolowana) – dla auta nad pustką pod drzewami */
+  roadEstimate = (x: number, z: number): number | null => {
+    const rd = this.road;
+    if (!rd) return null;
+    let best: number | null = null, bd = 12;
+    this.nearSamples(x, z, 12, (i) => {
+      if (rd.stamp[i] !== rd.pass) return;
+      for (const j of rd.adj[i]) {
+        if (rd.stamp[j] !== rd.pass) continue;
+        const ax = rd.sx[i], az = rd.sz[i], dx = rd.sx[j] - ax, dz = rd.sz[j] - az;
+        const L2 = dx * dx + dz * dz || 1;
+        const t = Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / L2));
+        const d = Math.hypot(x - ax - dx * t, z - az - dz * t);
+        if (d < bd) {
+          bd = d;
+          best = rd.est[i] + (rd.est[j] - rd.est[i]) * t;
+        }
+      }
+    });
+    return best;
+  };
+
+  private updateUnderlay(x: number, y: number, z: number) {
+    const rd = this.road;
+    if (!rd || this.source === "ion-osm") return;
+    const now = performance.now();
+    if (now < rd.nextAt) return;
+    rd.nextAt = now + 300;
+    const C = this.C;
+    try {
+      const R = CesiumWorld.UNDERLAY_R;
+      let start = -1, sd = 30;
+      this.nearSamples(x, z, 30, (i) => {
+        const d = Math.hypot(rd.sx[i] - x, rd.sz[i] - z);
+        if (d < sd) {
+          sd = d;
+          start = i;
+        }
+      });
+      const pass = ++rd.pass;
+      if (start < 0) return;
+      // BFS po ulicach: wysokość i spadek sąsiada to punkt wyjścia dla kolejnej próbki
+      let budget = 50;
+      const grade = new Map<number, number>([[start, 0]]);
+      rd.est[start] = y;
+      rd.stamp[start] = pass;
+      const queue = [start];
+      const unmeasured: number[] = [];
+      for (let qi = 0; qi < queue.length; qi++) {
+        const i = queue[qi];
+        const guess = rd.est[i];
+        const d = Math.hypot(rd.sx[i] - x, rd.sz[i] - z);
+        let h = rd.sh[i];
+        const known = !Number.isNaN(h);
+        const stale = !known ? now - rd.tried[i] > 1500 : (rd.sd[i] > 30 && rd.sd[i] > d * 2) || Math.abs(h - guess) > 8;
+        if (stale && budget > 0) {
+          budget--;
+          let m = this.roadSurfaceAt(rd.sx[i], rd.sz[i], guess, i === start ? 2 : 3);
+          let hole = false;
+          if (m === null) {
+            // promień z góry: trafienie przy przewidywanej jezdni lub niżej = zwykła nawierzchnia;
+            // wyraźnie wyżej (korona drzewa, bryła) albo pusto blisko auta = dziura w skanie
+            const top = this.pickTiles(this.downRay(rd.sx[i], rd.sz[i], guess + 40), 90);
+            if (top) {
+              const th = C.Cartographic.fromCartesian(top).height;
+              if (th <= guess + 0.6) m = th;
+              else hole = true;
+            } else if (d < 70) hole = true; // blisko auta kafelki są wczytane – pusto = dziura w skanie
+          }
+          if (m !== null) {
+            rd.sh[i] = h = m;
+            rd.sd[i] = d;
+            rd.hole[i] = 0;
+          } else if (!known) {
+            rd.tried[i] = now;
+            rd.hole[i] = hole ? 1 : 0;
+          }
+        }
+        if (Number.isNaN(h)) unmeasured.push(i);
+        else rd.est[i] = h;
+        const base = rd.est[i], gr = grade.get(i) ?? 0;
+        for (const j of rd.adj[i]) {
+          if (rd.stamp[j] === pass) continue;
+          if (Math.hypot(rd.sx[j] - x, rd.sz[j] - z) > R) continue;
+          const len = Math.hypot(rd.sx[j] - rd.sx[i], rd.sz[j] - rd.sz[i]);
+          rd.stamp[j] = pass;
+          rd.est[j] = base + gr * len;
+          const hj = rd.sh[j];
+          grade.set(j, Number.isNaN(hj) || len < 1 ? gr : Math.max(-0.12, Math.min(0.12, (hj - base) / len)));
+          queue.push(j);
+        }
+      }
+      // luki (pod koronami) – interpolacja między zmierzonymi punktami wzdłuż ulic
+      for (let it = 0; it < 40; it++)
+        for (const i of unmeasured) {
+          let sum = 0, cnt = 0;
+          for (const j of rd.adj[i])
+            if (rd.stamp[j] === pass) {
+              sum += rd.est[j];
+              cnt++;
+            }
+          if (cnt) rd.est[i] = sum / cnt;
+        }
+
+      // geometria podkładu: czworokąt na krawędź (wydłużony, by domknąć łuki), 25 cm pod nawierzchnią
+      const pos: number[] = [];
+      const idx: number[] = [];
+      const v = new C.Cartesian3();
+      const put = (px: number, h: number, pz: number) => {
+        this.toCartesian(px, h, pz, v);
+        pos.push(v.x, v.y, v.z);
+      };
+      for (const ed of rd.edges) {
+        if (rd.stamp[ed.a] !== pass || rd.stamp[ed.b] !== pass) continue;
+        // tylko tam, gdzie pomiar faktycznie nie znalazł nawierzchni (dziura pod koroną)
+        const holeA = Number.isNaN(rd.sh[ed.a]) && rd.hole[ed.a] === 1, holeB = Number.isNaN(rd.sh[ed.b]) && rd.hole[ed.b] === 1;
+        if (!holeA && !holeB) continue;
+        const ax = rd.sx[ed.a], az = rd.sz[ed.a], bx = rd.sx[ed.b], bz = rd.sz[ed.b];
+        const L = Math.hypot(bx - ax, bz - az);
+        if (L < 0.1) continue;
+        const dx = (bx - ax) / L, dz = (bz - az) / L;
+        const hw = ed.w / 2 + 2.5, ext = ed.w * 0.5 + 1.5; // z chodnikami (pod koronami też ich brak)
+        const px = -dz * hw, pz = dx * hw;
+        const ha = rd.est[ed.a] - 0.25, hb = rd.est[ed.b] - 0.25;
+        const x0 = ax - dx * ext, z0 = az - dz * ext, x1 = bx + dx * ext, z1 = bz + dz * ext;
+        const k = pos.length / 3;
+        put(x0 + px, ha, z0 + pz);
+        put(x0 - px, ha, z0 - pz);
+        put(x1 + px, hb, z1 + pz);
+        put(x1 - px, hb, z1 - pz);
+        idx.push(k, k + 1, k + 2, k + 1, k + 3, k + 2);
+      }
+      let prim: CesiumNS.Primitive | null = null;
+      if (idx.length) {
+        const values = new Float64Array(pos);
+        const geometry = new C.Geometry({
+          attributes: {
+            position: new C.GeometryAttribute({ componentDatatype: C.ComponentDatatype.DOUBLE, componentsPerAttribute: 3, values }),
+          } as unknown as CesiumNS.GeometryAttributes,
+          indices: pos.length / 3 > 65535 ? new Uint32Array(idx) : new Uint16Array(idx),
+          primitiveType: C.PrimitiveType.TRIANGLES,
+          boundingSphere: C.BoundingSphere.fromVertices(pos),
+        });
+        prim = new C.Primitive({
+          geometryInstances: new C.GeometryInstance({
+            geometry,
+            attributes: { color: C.ColorGeometryInstanceAttribute.fromColor(C.Color.fromBytes(84, 86, 90)) },
+          }),
+          appearance: new C.PerInstanceColorAppearance({ flat: true, translucent: false, closed: false }),
+          asynchronous: false,
+          allowPicking: false,
+        });
+        this.scene.primitives.add(prim);
+      }
+      if (rd.prim) this.scene.primitives.remove(rd.prim);
+      rd.prim = prim;
+    } catch (e) {
+      console.warn("podkład jezdni", e);
+    }
   }
 
   setCarVisible(v: boolean) {
@@ -812,6 +1161,7 @@ export class CesiumWorld implements Surface {
     const m = this.carPrimitive;
     if (!m) return;
     const pos = this.toCartesian(x, y, z);
+    if (this.road) this.updateUnderlay(x, y, z);
     // Cesium: heading 0 = model +X na wschód; w grze heading 0 = północ
     this.hpr.heading = heading - Math.PI / 2;
     this.hpr.pitch = pitch;
@@ -835,9 +1185,14 @@ export class CesiumWorld implements Surface {
   }
 
   // ------------------------------------------------------------ znaczniki celu / checkpointy
-  createMarker(color: string, radius: number): Marker {
+  /**
+   * Znacznik: wysoka kolumna światła + okrąg na ziemi, albo (gate) brama w poprzek całej jezdni:
+   * półprzezroczysta ściana od krawężnika do krawężnika i dwa słupki – widoczna też na zboczach.
+   */
+  createMarker(color: string, radius: number, gate?: { dx: number; dz: number; half: number }): Marker {
     const C = this.C;
     const col = C.Color.fromCssColorString(color);
+    if (gate) return this.createGate(col, radius, gate);
     const beam = this.viewer.entities.add({
       cylinder: {
         length: 420,
@@ -871,6 +1226,49 @@ export class CesiumWorld implements Surface {
       setVisible(v) {
         beam.show = v;
         ring.show = v;
+      },
+    };
+    return marker;
+  }
+
+  private createGate(col: CesiumNS.Color, radius: number, gate: { dx: number; dz: number; half: number }): Marker {
+    const C = this.C;
+    // normalna (w poprzek jezdni) do kierunku jazdy (dx, dz)
+    const nx = -gate.dz, nz = gate.dx;
+    const beam = this.viewer.entities.add({
+      cylinder: { length: 420, topRadius: radius * 0.35, bottomRadius: radius * 0.6, material: col.withAlpha(0.22), outline: false },
+    });
+    const wall = this.viewer.entities.add({
+      wall: { positions: [], material: col.withAlpha(0.3), outline: false },
+    });
+    const top = this.viewer.entities.add({
+      polyline: { positions: [], width: 6, material: col.withAlpha(0.95) },
+    });
+    const posts = [0, 1].map(() =>
+      this.viewer.entities.add({ cylinder: { length: 6.5, topRadius: 0.35, bottomRadius: 0.35, material: col.withAlpha(0.95), outline: false } })
+    );
+    const ents = [beam, wall, top, ...posts];
+    this.exclude.push(...ents);
+    const toCart = (x: number, h: number, z: number) => this.toCartesian(x, h, z);
+    const H = 5.5;
+    const marker: Marker = {
+      x: 0, z: 0, h: 0, refined: false,
+      entities: ents,
+      setPosition(x, z, h) {
+        marker.x = x; marker.z = z; marker.h = h;
+        const ax = x - nx * gate.half, az = z - nz * gate.half;
+        const bx = x + nx * gate.half, bz = z + nz * gate.half;
+        beam.position = new C.ConstantPositionProperty(toCart(x, h + 110, z));
+        const w = wall.wall!;
+        w.positions = new C.ConstantProperty([toCart(ax, h + H, az), toCart(bx, h + H, bz)]);
+        w.minimumHeights = new C.ConstantProperty([h - 2, h - 2]);
+        w.maximumHeights = new C.ConstantProperty([h + H, h + H]);
+        top.polyline!.positions = new C.ConstantProperty([toCart(ax, h + H, az), toCart(bx, h + H, bz)]);
+        posts[0].position = new C.ConstantPositionProperty(toCart(ax, h + H / 2 - 0.5, az));
+        posts[1].position = new C.ConstantPositionProperty(toCart(bx, h + H / 2 - 0.5, bz));
+      },
+      setVisible(v) {
+        for (const e of ents) e.show = v;
       },
     };
     return marker;
@@ -933,9 +1331,11 @@ export class CesiumWorld implements Surface {
 
   render() {
     this.picker?.newFrame();
+    this.cleaner?.process();
     this.viewer.resize();
     try {
       this.viewer.render();
+      this.rememberSelected();
     } catch (e) {
       // zabezpieczenie: jeśli efekt obrazu zawiedzie na tej karcie/sterowniku – usuń go i rysuj dalej bez niego
       if (!this.finish) throw e;

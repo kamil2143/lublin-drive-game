@@ -11,10 +11,16 @@ export interface Settings {
   sensitivity: number;
   sound: boolean;
   volume: number;
+  /** głośność radia 0..1 */
+  radioVolume: number;
+  /** ostatnio słuchana stacja (-1 = radio wyłączone) */
+  radioStation: number;
   /** promień wczytywania okolicy przy starcie (m) */
   preloadRadius: number;
   /** wyostrzanie CAS + korekcja kolorów */
   sharpen: boolean;
+  /** wygładzanie krawędzi MSAA: 1 = wył., 2×, 4× */
+  msaa: number;
 }
 
 export interface RaceState {
@@ -57,12 +63,16 @@ export interface HudState {
   targetBearing: number;
   targetKind: "none" | "random" | "waypoint" | "poi" | "race";
   mapOpen: boolean;
+  /** przelot kamery nad autem po wczytaniu – HUD ukryty */
+  intro: boolean;
+  /** wyścig: jazda pod prąd względem trasy */
+  wrongWay: boolean;
 }
 
 const SETTINGS_KEY = "lublin3d.settings";
 
 function loadSettings(): Settings {
-  const def: Settings = { quality: "medium", carColor: "#c8102e", sensitivity: 1, sound: true, volume: 0.7, preloadRadius: 500, sharpen: true };
+  const def: Settings = { quality: "medium", carColor: "#c8102e", sensitivity: 1, sound: true, volume: 0.7, radioVolume: 0.55, radioStation: -1, preloadRadius: 500, sharpen: true, msaa: 2 };
   if (typeof window === "undefined") return def;
   try {
     const raw = window.localStorage.getItem(SETTINGS_KEY);
@@ -85,7 +95,7 @@ let state: HudState = {
   startId: "plac-litewski",
   targetName: "",
   targetDist: 0,
-  cameraMode: "TPP blisko",
+  cameraMode: "TPP daleko",
   toast: null,
   toastId: 0,
   panel: null,
@@ -99,6 +109,8 @@ let state: HudState = {
   targetBearing: 0,
   targetKind: "none",
   mapOpen: false,
+  intro: false,
+  wrongWay: false,
 };
 
 const listeners = new Set<() => void>();

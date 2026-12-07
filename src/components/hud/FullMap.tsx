@@ -268,7 +268,7 @@ function MapScreen({ game }: { game: Game }) {
     setGrabbing(false);
     if (performance.now() - d.lt > 80) view.current.vx = view.current.vz = 0;
     if (d.moved) return;
-    // krótkie kliknięcie: miejsce lub pinezka
+    // krótkie kliknięcie: miejsce (pinezka z trasą – podwójne kliknięcie)
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
     const h = hitTest(sx, sy);
@@ -280,16 +280,18 @@ function MapScreen({ game }: { game: Game }) {
       }
       return;
     }
-    const w = layers.toWorld(viewFor(e.currentTarget), sx, sy);
-    placePin(w.x, w.z);
   };
   const onWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     zoomAt(Math.exp(-e.deltaY * 0.0018), e.clientX - rect.left, e.clientY - rect.top);
   };
+  // podwójne kliknięcie: pinezka i trasa GPS do najbliższej drogi
   const onDouble = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    zoomAt(2.4, e.clientX - rect.left, e.clientY - rect.top);
+    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    if (hitTest(sx, sy)) return;
+    const w = layers.toWorld(viewFor(e.currentTarget), sx, sy);
+    placePin(w.x, w.z);
   };
 
   // ulica i dzielnica pod kursorem (co 150 ms)
@@ -353,7 +355,7 @@ function MapScreen({ game }: { game: Game }) {
         {/* legenda klawiszy + info pod kursorem */}
         <div className="absolute inset-x-0 bottom-0 flex flex-wrap items-center justify-between gap-3 bg-gradient-to-t from-black/85 to-transparent px-6 pb-4 pt-10 text-xs">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-white/80">
-            <Key k="LPM">Pinezka</Key>
+            <Key k="2× LPM">Trasa</Key>
             <Key k="PPM / Del">Usuń pinezkę</Key>
             <Key k="Przeciągnij">Przesuń</Key>
             <Key k="Kółko">Zoom</Key>

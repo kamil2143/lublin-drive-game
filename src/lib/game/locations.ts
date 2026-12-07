@@ -13,7 +13,7 @@ export interface StartPoint {
 
 export const START_POINTS: StartPoint[] = [
   { id: "plac-litewski", name: "Plac Litewski", hint: "Krakowskie Przedmieście", lat: 51.2483, lon: 22.5597, street: /^Krakowskie Przedmieście$/ },
-  { id: "zamek", name: "Zamek Lubelski / Podzamcze", hint: "Al. Tysiąclecia", lat: 51.2519, lon: 22.5706, street: /Tysiąclecia/ },
+  { id: "zamek", name: "Zamek Lubelski / Podzamcze", hint: "Al. Tysiąclecia", lat: 51.25171, lon: 22.56898, street: /Tysiąclecia/ },
   { id: "arena", name: "Arena Lublin", hint: "ul. Stadionowa", lat: 51.2324, lon: 22.5585, street: /Stadionowa/ },
   { id: "rondo-dmowskiego", name: "Rondo Dmowskiego", hint: "Al. Tysiąclecia / Unii Lubelskiej", lat: 51.2509, lon: 22.5745, street: /Rondo (Romana )?Dmowskiego/ },
   { id: "csk", name: "CSK / Al. Racławickie", hint: "Plac Teatralny", lat: 51.2474, lon: 22.5470, street: /Racławickie/ },

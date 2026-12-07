@@ -34,8 +34,13 @@ export interface CarTelemetry {
   manual: boolean;
   shiftEvent: number; // licznik zmian biegu (dla dźwięku)
   liftOff: number; // licznik odjęć gazu przy wysokich obrotach (strzał z wydechu)
+  limiter: number; // licznik odcięć zapłonu na odcince (dźwięk)
   ax: number; // przyspieszenie wzdłużne (m/s²)
   ay: number; // przyspieszenie boczne (m/s²)
+  blink: number; // kierunkowskaz: -1 lewy, 0 brak, 1 prawy
+  blinkLit: boolean; // lampka w tej chwili świeci (miganie)
+  handbrake: boolean; // zaciągnięty ręczny (kontrolka)
+  tractionLoss: boolean; // poślizg / buksowanie (migająca kontrolka)
 }
 
 /** Źródło informacji o nawierzchni i przeszkodach (współrzędne lokalne gry, y = wys. elipsoidalna). */
@@ -44,6 +49,8 @@ export interface Surface {
   groundHeight(x: number, z: number, fromY: number): number | null;
   /** odległość do przeszkody wzdłuż poziomego promienia (dx,dz) z wysokości y, lub null */
   obstacle(x: number, z: number, y: number, dx: number, dz: number, maxLen: number): number | null;
+  /** szacowana wysokość jezdni tam, gdzie skan nie ma nawierzchni (pod koronami drzew) */
+  roadEstimate?(x: number, z: number): number | null;
 }
 
 // --- parametry auta (sportowe coupé, RWD) ---
@@ -57,6 +64,12 @@ const C_FRONT = 95000; // sztywność boczna opon (N/rad)
 const C_REAR = 105000;
 const MU = 1.25; // przyczepność asfaltu
 const MU_HANDBRAKE = 0.38; // zablokowany tył – mała przyczepność boczna
+/** tempo wygaszania driftu po puszczeniu ręcznego (1/s) – mniejsze = łagodniejszy powrót */
+const DRIFT_RELEASE = 0.6;
+/** poziom driftu podtrzymywany gazem w poślizgu po puszczeniu ręcznego */
+const DRIFT_SUSTAIN = 0.7;
+/** tempo obracania nosa w kierunek jazdy po puszczeniu ręcznego (1/s) */
+const RECOVER_RATE = 1.4;
 const GEARS = [3.15, 2.18, 1.62, 1.28, 1.04, 0.86];
 const REVERSE = 3.0;
 const FINAL = 3.55;
@@ -76,6 +89,9 @@ function torque(rpm: number) {
 }
 
 const _e = new THREE.Euler(0, 0, 0, "YXZ");
+
+/** odległości próbek nawierzchni wzdłuż auta (m) */
+const FIT_OFFS = [-9, -6, -3, 0, 3, 6, 9];
 
 export class CarController {
   readonly position = new THREE.Vector3();
@@ -97,7 +113,8 @@ export class CarController {
   onRoad: ((x: number, z: number) => boolean) | null = null;
   telemetry: CarTelemetry = {
     speedKmh: 0, gear: "N", rpm: IDLE, throttle: 0, slip: 0, braking: false, reversing: false, grounded: false,
-    impact: 0, scrape: 0, nitro: 1, nitroActive: false, manual: false, shiftEvent: 0, liftOff: 0, ax: 0, ay: 0,
+    impact: 0, scrape: 0, nitro: 1, nitroActive: false, manual: false, shiftEvent: 0, liftOff: 0, limiter: 0, ax: 0, ay: 0,
+    blink: 0, blinkLit: false, handbrake: false, tractionLoss: false,
   };
 
   // stan dynamiki w układzie auta
@@ -105,9 +122,17 @@ export class CarController {
   private vy = 0; // bocznie (+ w prawo)
   private yawRate = 0;
   private gear = 1; // 1..6, -1 = R
+  /** jak długo auto stoi w miejscu / jak długo na postoju trzymany jest hamulec (wsteczny) */
+  private stoppedFor = 0;
+  private brakeHeldStopped = 0;
+  /** stan driftu 0..1 (ręczny / poślizg z gazem) – słabszy asystent, mocniejsza fizyka opon */
+  private drift = 0;
+  private driftSteer = 0;
   private shiftTimer = 0;
   private rpm = IDLE;
   private lastThrottle = 0;
+  /** odcinka: pozostały czas odcięcia zapłonu (s) */
+  private cutT = 0;
   private ax = 0;
   private ay = 0;
   // zawieszenie (wizualne)
@@ -172,8 +197,9 @@ export class CarController {
     this.gear = 1;
     this.rpm = IDLE;
     this.pitch = this.roll = 0;
+    this.drift = 0;
     this.suspPitch = this.suspRoll = this.suspPitchVel = this.suspRollVel = 0;
-    Object.assign(this.telemetry, { speedKmh: 0, gear: "N", rpm: IDLE, slip: 0, braking: false, reversing: false, ax: 0, ay: 0, scrape: 0 });
+    Object.assign(this.telemetry, { speedKmh: 0, gear: "N", rpm: IDLE, slip: 0, braking: false, handbrake: false, tractionLoss: false, reversing: false, ax: 0, ay: 0, scrape: 0 });
     this.syncModel();
   }
 
@@ -212,7 +238,13 @@ export class CarController {
     // ---- automatyczny wybór kierunku jazdy ----
     const speed = Math.abs(this.vx);
     if (!this.manual) {
-      if (c.brake > 0 && c.throttle === 0 && speed < 0.8 && this.gear !== -1) this.gear = -1;
+      // wsteczny dopiero po pełnym zatrzymaniu: 0,5 s trzymania S, albo od razu, gdy auto już stało ≥0,5 s
+      // (inaczej przy hamowaniu do zera auto od razu cofało i nie dało się po prostu stanąć)
+      const still = speed < 0.12;
+      this.stoppedFor = still ? this.stoppedFor + dt : 0;
+      this.brakeHeldStopped = still && c.brake > 0 && c.throttle === 0 ? this.brakeHeldStopped + dt : 0;
+      const waitedBefore = this.stoppedFor - this.brakeHeldStopped >= 0.5;
+      if (this.gear !== -1 && this.brakeHeldStopped > 0 && (this.brakeHeldStopped >= 0.5 || waitedBefore)) this.gear = -1;
       if (c.throttle > 0 && this.gear === -1 && this.vx > -0.8) this.gear = 1;
     }
     const reverse = this.gear === -1;
@@ -223,11 +255,22 @@ export class CarController {
     // ---- obroty silnika ----
     const ratio = (reverse ? REVERSE : GEARS[this.gear - 1]) * FINAL;
     const wheelRpm = (Math.abs(this.vx) / WHEEL_R) * (60 / (2 * Math.PI));
+    // ogranicznik liczony z obrotów kół: na danym biegu powyżej czerwonego pola brak napędu
+    const atLimiter = !reverse && wheelRpm * ratio >= REDLINE - 60;
     let targetRpm = Math.max(IDLE, wheelRpm * ratio);
     // ruszanie: sprzęgło trzyma wyższe obroty
     if (speed < 6 && drive > 0) targetRpm = Math.max(targetRpm, 2600 + drive * 1800);
     if (this.shiftTimer > 0) targetRpm *= 0.92;
     this.rpm += (Math.min(REDLINE + 150, targetRpm) - this.rpm) * Math.min(1, dt * (this.shiftTimer > 0 ? 18 : 10));
+    // odcinka: na czerwonym polu z gazem zapłon jest odcinany na ~60 ms – obroty opadają
+    // o kilkaset i znowu dobijają do ogranicznika (charakterystyczne „tłuczenie” ~8 razy/s)
+    if (this.cutT > 0) {
+      this.cutT -= dt;
+      this.rpm -= 3200 * dt;
+    } else if (drive > 0.3 && (atLimiter || this.rpm >= REDLINE) && this.shiftTimer <= 0) {
+      this.cutT = 0.06;
+      tel.limiter++;
+    }
 
     if (!this.manual && !reverse && this.shiftTimer <= 0) {
       if (this.rpm > REDLINE - 250 && this.gear < 6) {
@@ -247,10 +290,12 @@ export class CarController {
 
     // ---- siły wzdłużne ----
     let engineForce = 0;
-    if (drive > 0 && this.shiftTimer <= 0 && this.rpm < REDLINE) {
+    // ogranicznik liczony z obrotów kół (a nie wygładzonych obrotów silnika): na biegu
+    // powyżej czerwonego pola silnik nie napędza auta – prędkość nie rośnie mimo gazu
+    if (drive > 0 && this.shiftTimer <= 0 && this.rpm < REDLINE && this.cutT <= 0 && !atLimiter) {
       engineForce = (torque(this.rpm) * ratio * 0.88 * drive) / WHEEL_R;
     }
-    const nitroOn = c.nitro && tel.nitro > 0.01 && drive > 0 && !reverse;
+    const nitroOn = c.nitro && tel.nitro > 0.01 && drive > 0 && !reverse && !atLimiter;
     if (nitroOn) {
       engineForce += NITRO_FORCE;
       tel.nitro = Math.max(0, tel.nitro - dt * 0.22);
@@ -260,7 +305,8 @@ export class CarController {
     tel.nitroActive = nitroOn;
     if (reverse) engineForce = -engineForce;
     const dirSign = Math.sign(this.vx) || (reverse ? -1 : 1);
-    const brakeForce = speed < 0.3 ? 0 : brakeIn * MASS * 12.5 * dirSign;
+    // hamulec działa aż do zera (przy postoju brak siły – nie pcha auta do tyłu)
+    const brakeForce = speed < 0.02 ? 0 : brakeIn * MASS * 12.5 * dirSign;
     // ręczny z gazem = palenie gumy (prawie bez hamowania), bez gazu = wytracanie prędkości
     const handbrakeForce = c.handbrake && speed > 0.3 ? MASS * (drive > 0 ? 0.5 : 3.0) * dirSign : 0;
     const engineBrake = drive === 0 && speed > 0.3 ? (this.rpm / REDLINE) * 1800 * dirSign : 0;
@@ -272,27 +318,73 @@ export class CarController {
     const wFront = Math.max(MASS * G * 0.2, (MASS * G * CG_REAR) / L - (MASS * this.ax * CG_HEIGHT) / L);
     const wRear = Math.max(MASS * G * 0.2, (MASS * G * CG_FRONT) / L + (MASS * this.ax * CG_HEIGHT) / L);
 
+    // ---- stan driftu (0..1) ----
+    // kąt znoszenia nadwozia: między kierunkiem jazdy a osią auta
+    const beta = Math.atan2(this.vy, Math.max(Math.abs(this.vx), 1));
+    // prędkość całkowita (nie tylko wzdłuż osi auta – ta maleje, gdy auto jedzie bokiem)
+    const vTot = Math.hypot(this.vx, this.vy);
+    // od ok. 40 km/h ręczny coraz słabiej odbiera tyłowi przyczepność – przy dużej prędkości
+    // wprowadza w kontrolowany poślizg zamiast obracać auto jak bąka
+    const highSpeed = THREE.MathUtils.smoothstep(vTot, 11, 42);
+    // ręczny rozpoczyna drift; po puszczeniu gaz + kierownica (w trwającym poślizgu) go przedłużają,
+    // a bez gazu auto powoli wraca na tor jazdy – nic nie dzieje się „samo”
+    const sliding = Math.abs(beta) > 0.1 && vTot > 5;
+    const sustain = !c.handbrake && sliding && drive > 0.3 && Math.abs(c.steer) > 0.1 && this.drift > 0.15 ? DRIFT_SUSTAIN : 0;
+    const driftTarget = c.handbrake && vTot > 4 ? 1 : sustain;
+    // puszczone A/D i ręczny = „chcę jechać prosto”: szybszy powrót
+    const noSteer = !c.handbrake && Math.abs(c.steer) < 0.1;
+    const fall = sustain > 0 ? 0.4 : noSteer ? DRIFT_RELEASE * 2.3 : DRIFT_RELEASE;
+    this.drift += (driftTarget - this.drift) * Math.min(1, dt * (driftTarget > this.drift ? 5 : fall));
+    const drift = this.drift;
+    // powrót po puszczeniu ręcznego: nos auta obraca się z powrotem w kierunek jazdy
+    // (a nie tor jazdy skręca za nosem); z gazem słabiej (drift trwa dłużej)
+    const recover = c.handbrake ? 0 : THREE.MathUtils.smoothstep(vTot, 3, 8) * (1 - 0.7 * drive * (noSteer ? 0.3 : 1));
+    // wygładzony skręt dla driftu: klawiatura daje 0/1 – krótkie stuknięcie = częściowa kontra
+    this.driftSteer += (c.steer - this.driftSteer) * Math.min(1, dt * 6);
+    const hbGrip = c.handbrake ? THREE.MathUtils.lerp(MU_HANDBRAKE / MU, 0.76, highSpeed) : 1;
+    // gaz w poślizgu „pali” tylne koła: mniejsza przyczepność tyłu = utrzymanie driftu
+    const powerLoss = drift * drive * (0.38 - 0.12 * highSpeed);
+    // największy kąt znoszenia: duży przy małej prędkości (bączki), mały przy dużej
+    const maxBeta = THREE.MathUtils.lerp(1.05, 0.38, THREE.MathUtils.smoothstep(vTot, 6, 40));
+
     // ---- skręt (mniejszy kąt przy prędkości) ----
-    // przy prędkości mniejszy kąt skrętu – precyzja na szybkich prostych
-    const maxSteer = 0.56 / (1 + Math.abs(this.vx) / 15) + 0.05;
+    // przy prędkości mniejszy kąt skrętu – precyzja na szybkich prostych; w drifcie większy zakres
+    // tylko przy kontrze (skręt w stronę znoszenia tyłu), nie przy dokręcaniu w zakręt
+    const counter = c.steer * beta > 0 ? drift : 0;
+    const maxSteer = 0.56 / (1 + Math.abs(this.vx) / 15) + 0.05 + counter * 0.26;
     const target = c.steer * maxSteer;
-    this.steerAngle += (target - this.steerAngle) * Math.min(1, dt * (c.steer === 0 ? 6.5 : 4.6));
+    this.steerAngle += (target - this.steerAngle) * Math.min(1, dt * (c.steer === 0 ? 6.5 : 4.6 + drift * 2));
 
     // ---- integracja w podkrokach (stabilność sił opon) ----
     const steps = 4;
     const h = dt / steps;
     let slipR = 0;
-    const rearMu = c.handbrake ? MU_HANDBRAKE : MU;
+    const rearMu = MU * hbGrip * (1 - powerLoss);
     const tractionMax = rearMu * wRear;
-    // kontrola trakcji: bez ręcznego napęd nie przekracza ~80% przyczepności (brak buksowania przy ruszaniu)
-    const tcLimit = c.handbrake ? tractionMax : tractionMax * 0.8;
+    // kontrola trakcji: poza driftem napęd nie przekracza ~80% przyczepności (brak buksowania przy ruszaniu)
+    const tcLimit = c.handbrake || drift > 0.3 ? tractionMax : tractionMax * 0.8;
     const fDrive = THREE.MathUtils.clamp(engineForce, -tcLimit, tcLimit);
-    const wheelspin = c.handbrake && Math.abs(engineForce) > tractionMax * 1.02 && speed > 4;
-    // okrąg tarcia: napęd zjada przyczepność boczną tyłu
-    // okrąg tarcia; przy małej prędkości tył zawsze trzyma się drogi (bez zarzucania przy starcie)
-    const lowSpeedGrip = c.handbrake ? 0.08 : THREE.MathUtils.lerp(0.9, 0.35, Math.min(1, speed / 25));
+    const wheelspin = (c.handbrake || drift > 0.3) && Math.abs(engineForce) > tractionMax * 1.02 && speed > 4;
+    // okrąg tarcia: napęd zjada przyczepność boczną tyłu;
+    // przy małej prędkości (bez driftu) tył zawsze trzyma się drogi (bez zarzucania przy starcie)
+    const lowSpeedGrip = c.handbrake ? 0.08 : THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.9, 0.35, Math.min(1, speed / 25)), 0.15, drift);
     const rearCap = Math.sqrt(Math.max((tractionMax * lowSpeedGrip) ** 2, tractionMax ** 2 - fDrive * fDrive));
+    // asystent stabilności (arcade, „przyklejone” auto) słabnie w drifcie
+    const assist = Math.max(0, 1 - drift * 1.6) ** 2;
+    // bączki: ręczny przy małej prędkości – sterowany obrót zamiast fizyki opon
+    const donut = c.handbrake ? 1 - THREE.MathUtils.smoothstep(speed, 6, 13) : 0;
     for (let i = 0; i < steps; i++) {
+      // powrót po puszczeniu ręcznego: nos auta obraca się w kierunek jazdy (pęd zostaje
+      // w świecie, obraca się tylko nadwozie) – zanim opony zdążą skręcić tor za nosem
+      if (recover > 0 && this.vx > 3) {
+        const b = Math.atan2(this.vy, this.vx);
+        const rot = b * (1 - Math.exp(-RECOVER_RATE * (noSteer ? 2 : 1) * h)) * recover;
+        this.heading += rot;
+        const cr = Math.cos(rot), sr = Math.sin(rot);
+        const vx0 = this.vx;
+        this.vx = vx0 * cr + this.vy * sr;
+        this.vy = this.vy * cr - vx0 * sr;
+      }
       const absVx = Math.max(Math.abs(this.vx), 0.5);
       const delta = this.steerAngle;
       const alphaF = Math.atan2(this.vy + CG_FRONT * this.yawRate, absVx) - delta * Math.sign(this.vx || 1);
@@ -303,8 +395,10 @@ export class CarController {
 
       const fx = fDrive - brakeForce - handbrakeForce - engineBrake - resist - slope;
       const axLocal = fx / MASS + this.vy * this.yawRate;
-      const ayLocal = (fyf * Math.cos(delta) + fyr) / MASS - this.vx * this.yawRate;
-      const yawAcc = (CG_FRONT * fyf * Math.cos(delta) - CG_REAR * fyr) / INERTIA;
+      // w drifcie siły opon przejmuje sterowany model driftu (niżej)
+      const tyre = (1 - drift) ** 2;
+      const ayLocal = ((fyf * Math.cos(delta) + fyr) / MASS) * tyre - this.vx * this.yawRate;
+      const yawAcc = ((CG_FRONT * fyf * Math.cos(delta) - CG_REAR * fyr) / INERTIA) * tyre;
 
       const prevVx = this.vx;
       this.vx += axLocal * h;
@@ -314,34 +408,66 @@ export class CarController {
       this.yawRate += yawAcc * h;
 
       // niskie prędkości: model kinematyczny (stabilne manewry)
-      if (Math.abs(this.vx) < 3 && !c.handbrake) {
-        const k = 1 - Math.abs(this.vx) / 3;
+      if (Math.abs(this.vx) < 3 && !c.handbrake && drift < 0.5) {
+        const k = (1 - Math.abs(this.vx) / 3) * (1 - drift * 2);
         const kinYaw = (this.vx / L) * Math.tan(delta);
         this.yawRate = this.yawRate * (1 - k) + kinYaw * k;
         this.vy *= 1 - k * 0.5;
       }
-      // asystent stabilności (arcade): bez ręcznego auto trzyma się drogi jak przyklejone –
-      // odbiór obrotu dąży do toru kinematycznego ograniczonego przyczepnością, poślizg boczny jest tłumiony
-      if (!c.handbrake) {
+      // asystent stabilności: poza driftem auto trzyma się drogi jak przyklejone –
+      // obrót dąży do toru kinematycznego ograniczonego przyczepnością, poślizg boczny jest tłumiony
+      if (assist > 0) {
         const kin = (this.vx / L) * Math.tan(delta);
         const maxYaw = (MU * G * 1.38) / Math.max(3, Math.abs(this.vx));
         const target = THREE.MathUtils.clamp(kin, -maxYaw, maxYaw);
-        const k = 1 - Math.exp(-14 * h);
+        const k = (1 - Math.exp(-14 * h)) * assist;
         this.yawRate += (target - this.yawRate) * k;
-        this.vy *= Math.exp(-17 * h);
-        this.yawRate *= 1 - 0.4 * h;
-      } else {
-        // ręczny: tył traci przyczepność, auto zachowuje pęd i obrót – długie poślizgi bokiem
-        // i pełne 360° (bączki) przy Spacja + A/D + W; bez skrętu obrót powoli wygasa
+        this.vy *= Math.exp(-17 * h * assist);
+        this.yawRate *= 1 - 0.4 * h * assist;
+      }
+      if (drift > 0) {
+        // ---- sterowany model driftu ----
+        const bNow = Math.atan2(this.vy, Math.max(Math.abs(this.vx), 1));
+        const kin = (this.vx / L) * Math.tan(delta);
+        // obrót: kierownica (słabiej przy dużej prędkości) + gaz dokręca auto w stronę poślizgu
+        // (power oversteer) – kontra kierownicą go łapie i prostuje auto
+        // siła skrętu i maks. obrót maleją z prędkością; kontra (skręt w stronę znoszenia) działa mocniej
+        const ds = this.driftSteer;
+        const isCounter = ds * bNow > 0;
+        const steerGain = (1.9 / (1 + vTot / 12)) * (isCounter ? 2 : 1);
+        const yawMax = 2.6 / (1 + vTot / 14);
+        const powerYaw = (-bNow * drive * 1.5) / (1 + vTot / 20);
+        const driftYaw = THREE.MathUtils.clamp(kin * 0.45 + ds * steerGain + powerYaw, -yawMax, yawMax);
+        // bez ręcznego przy prędkości: obrót z driftu wygasa (kierownica nadal działa)
+        const yawT = THREE.MathUtils.lerp(driftYaw, kin * 0.6, recover);
+        this.yawRate += (yawT - this.yawRate) * (1 - Math.exp(-6.5 * h)) * drift;
+        // przyczepność boczna ściąga kierunek jazdy do osi auta: szybciej przy dużej prędkości
+        // (krótkie, stabilne uślizgi), wolniej z gazem (długi drift)
+        // (obrót wektora prędkości, a nie kasowanie składowej bocznej – auto zachowuje pęd)
+        const grip = c.handbrake ? THREE.MathUtils.lerp(0.8, 2.4, highSpeed) : THREE.MathUtils.lerp(THREE.MathUtils.lerp(2.8, 0.9, drive), noSteer ? 2.4 : 1.5, recover);
+        const vMag = Math.hypot(this.vx, this.vy);
+        const fwdSign = Math.sign(this.vx) || 1;
+        this.vy -= this.vy * (1 - Math.exp(-grip * h)) * drift;
+        // ogranicznik kąta znoszenia
+        const lim = Math.tan(maxBeta) * Math.max(Math.abs(this.vx), 1);
+        if (Math.abs(this.vy) > lim) this.vy = Math.sign(this.vy) * lim;
+        // jazda bokiem wytraca prędkość (tarcie opon) – proporcjonalnie do kąta znoszenia
+        const sinB = Math.abs(this.vy) / Math.max(vMag, 0.1);
+        const keep = vMag * (1 - sinB * 0.55 * h * drift);
+        this.vx = fwdSign * Math.sqrt(Math.max(0, keep * keep - this.vy * this.vy));
+      }
+      if (donut > 0) {
+        // bączki: Spacja + A/D (+ W) przy małej prędkości – obrót w miejscu; bez skrętu wygasa
         const spinTarget = c.steer !== 0 ? c.steer * (1.5 + 1.3 * drive) * Math.min(1, 0.35 + Math.abs(this.vx) / 6 + drive) : this.yawRate * 0.96;
-        this.yawRate += (spinTarget - this.yawRate) * (1 - Math.exp(-2.2 * h));
-        this.vy *= Math.exp(-0.45 * h);
+        this.yawRate += (spinTarget - this.yawRate) * (1 - Math.exp(-2.2 * h)) * donut;
       }
       this.heading += this.yawRate * h;
       this.ax += (axLocal - this.ax) * Math.min(1, h * 10);
       this.ay += (ayLocal + this.vx * this.yawRate - this.ay) * Math.min(1, h * 10);
     }
-    if (speed < 0.05 && drive === 0) {
+    // trzymany hamulec zatrzymuje auto całkowicie i trzyma je w miejscu (też na pochyłości) –
+    // bez pełzania z prędkością ~1 km/h
+    if ((brakeIn > 0 && drive === 0 && Math.abs(this.vx) < 0.6) || (speed < 0.05 && drive === 0)) {
       this.vx = this.vy = this.yawRate = 0;
     }
 
@@ -361,7 +487,10 @@ export class CarController {
     tel.rpm = this.rpm;
     tel.throttle = drive;
     tel.gear = reverse ? "R" : kmh < 1 && drive === 0 && !this.manual ? "N" : String(this.gear);
-    tel.braking = brakeIn > 0 && speed > 0.3;
+    // światła stopu: zawsze przy wciśniętym hamulcu – także gdy auto już stoi
+    tel.braking = brakeIn > 0;
+    tel.handbrake = c.handbrake;
+    tel.tractionLoss = speed > 3 && (Math.abs(Math.atan2(this.vy, Math.max(Math.abs(this.vx), 1))) > 0.12 || (wheelspin && drive > 0.5));
     tel.reversing = reverse;
     tel.ax = this.ax;
     tel.ay = this.ay;
@@ -451,51 +580,92 @@ export class CarController {
     this.frame++;
     const fwd = this.forward(new THREE.Vector3());
     const rgt = this.right(new THREE.Vector3());
-    const B = 3.2, T = 1.4, TOL = 0.45;
-    const top = this.position.y + 2.5;
+    const spd = Math.abs(this.vx);
+    const T = 1.4;
     const tp = Math.tan(this.pitch), tr = Math.tan(this.roll);
-    const sample = (fo: number, ri: number, tol: number) => {
-      const x = this.position.x + fwd.x * fo + rgt.x * ri;
-      const z = this.position.z + fwd.z * fo + rgt.z * ri;
-      const h = surf.groundHeight(x, z, top);
-      if (h === null) return null;
-      const pred = this.roadY + fo * tp + ri * tr;
-      return Math.abs(h - pred) < tol ? h : null;
-    };
-    const front = sample(B, 0, TOL);
-    const rear = sample(-B, 0, TOL);
-    const center = sample(0, 0, TOL);
+    // Profil nawierzchni z 7 próbek wzdłuż auta (−9…+9 m). Promienie startują tuż nad przewidywaną
+    // jezdnią, a do próbek dopasowujemy prostą, odrzucając wszystko, co wystaje ponad nią –
+    // zeskanowane auta, ławki itp. w ogóle nie wpływają na wysokość: auto przez nie przenika.
+    const UP = 0.45, DOWN = 0.7 + Math.min(0.9, spd * 0.03);
+    const pts: number[] = [];
+    for (const fo of FIT_OFFS) {
+      const x = this.position.x + fwd.x * fo, z = this.position.z + fwd.z * fo;
+      const pred = this.roadY + fo * tp;
+      const h = surf.groundHeight(x, z, pred + UP);
+      if (h !== null && h > pred - DOWN * (1 + Math.abs(fo) / 9)) pts.push(fo, h);
+    }
     // boczne próbki naprzemiennie (przechył zmienia się wolno)
-    if (this.frame % 2 === 0) this.latCache[0] = sample(0, -T, TOL);
-    else this.latCache[1] = sample(0, T, TOL);
+    const ri = this.frame % 2 === 0 ? -T : T;
+    {
+      const pred = this.roadY + ri * tr;
+      const h = surf.groundHeight(this.position.x + rgt.x * ri, this.position.z + rgt.z * ri, pred + 0.3);
+      this.latCache[ri < 0 ? 0 : 1] = h !== null && h > pred - 0.3 ? h : null;
+    }
 
-    const valid = [front, rear, center].filter((v): v is number => v !== null);
-    this.telemetry.grounded = valid.length > 0;
-    if (!valid.length) {
+    // pustka pod koroną drzewa (skan bez jezdni) – jedź po wysokości z podkładu jezdni
+    if (!pts.length && surf.roadEstimate) {
+      const est = surf.roadEstimate(this.position.x, this.position.z);
+      if (est !== null && Math.abs(est - this.roadY) < 1.5) pts.push(0, est);
+    }
+    this.telemetry.grounded = pts.length > 0;
+    if (!pts.length) {
       // dłużej bez pasujących próbek (zmiana kafelka, krawędź) – zsynchronizuj bez filtra
       this.lostTime += dt;
-      if (this.lostTime > 0.4) {
-        const h = surf.groundHeight(this.position.x, this.position.z, this.position.y + 2.5);
+      if (this.lostTime > 0.25) {
+        // szukaj nawierzchni: najpierw nisko (pod małymi bryłami), wyżej dopiero gdy dłużej nic nie ma
+        // (auto pod siatką / duży uskok); wskoczenie o 0,4–3 m to dach małego obiektu – tylko w ostateczności
+        const base = Math.max(this.position.y, this.lastGroundY);
+        let h = surf.groundHeight(this.position.x, this.position.z, base + 0.6);
+        if (h === null && this.lostTime > 0.6) {
+          h = surf.groundHeight(this.position.x, this.position.z, base + 3);
+          if (h === null && this.lostTime > 1.5) h = surf.groundHeight(this.position.x, this.position.z, base + 30);
+          if (h !== null && h - this.lastGroundY > 0.4 && h - this.lastGroundY < 3 && this.lostTime < 3) h = null;
+        }
         if (h !== null) {
           this.position.y = this.roadY = this.lastGroundY = h;
+          this.verticalVel = 0;
           this.lostTime = 0;
           return;
         }
       }
-      this.verticalVel = Math.max(-4, this.verticalVel - G * dt);
-      if (this.position.y > this.lastGroundY - 3) this.position.y += this.verticalVel * dt;
+      // brak danych pod kołami (kafelek się podmienia) – auto trzyma wysokość zamiast spadać pod model
+      this.verticalVel = 0;
       return;
     }
     this.lostTime = 0;
 
-    // wysokość pod środkiem auta: płaszczyzna przód-tył + próbka środkowa
-    let targetY: number;
-    if (front !== null && rear !== null) targetY = center !== null ? (front + rear) * 0.25 + center * 0.5 : (front + rear) / 2;
-    else if (center !== null) targetY = center;
-    else targetY = (front ?? rear)! - (front !== null ? B : -B) * tp;
+    // prosta przez próbki; punkty wyraźnie ponad nią (bryły) odrzucane, dopasowanie powtarzane
+    let y0 = this.roadY, slope = tp;
+    let keep = pts.slice();
+    for (let it = 0; it < 4; it++) {
+      const n = keep.length / 2;
+      if (n === 1) {
+        y0 = keep[1] - keep[0] * tp;
+        slope = tp;
+        break;
+      }
+      let sx = 0, sy = 0, sxx = 0, sxy = 0;
+      for (let i = 0; i < keep.length; i += 2) {
+        sx += keep[i];
+        sy += keep[i + 1];
+        sxx += keep[i] * keep[i];
+        sxy += keep[i] * keep[i + 1];
+      }
+      const den = n * sxx - sx * sx;
+      slope = den > 1e-6 ? (n * sxy - sx * sy) / den : tp;
+      slope = THREE.MathUtils.clamp(slope, -0.35, 0.35);
+      y0 = (sy - slope * sx) / n;
+      const next: number[] = [];
+      for (let i = 0; i < keep.length; i += 2) if (keep[i + 1] - (y0 + slope * keep[i]) < 0.12) next.push(keep[i], keep[i + 1]);
+      if (next.length === keep.length || next.length === 0) break;
+      keep = next;
+    }
 
-    // filtr nawierzchni (jak zawieszenie): drobne garby są tłumione, wzniesienia śledzone
-    this.roadY += (targetY - this.roadY) * (1 - Math.exp(-dt * 7));
+    // filtr nawierzchni (jak zawieszenie): drobne nierówności tłumione, wzniesienia śledzone
+    let nextY = this.roadY + (y0 - this.roadY) * (1 - Math.exp(-dt * (7 + Math.min(14, spd * 0.5))));
+    // wznoszenie najwyżej jak strome zbocze (20%) – zapas na wypadek pojedynczej błędnej próbki
+    nextY = Math.min(nextY, this.roadY + spd * dt * 0.2 + dt * 0.15);
+    this.roadY = nextY;
     if (this.roadY < this.position.y - 0.4) {
       this.verticalVel -= G * dt;
       this.position.y = Math.max(this.roadY, this.position.y + this.verticalVel * dt);
@@ -506,8 +676,8 @@ export class CarController {
     }
     this.lastGroundY = this.roadY;
 
-    if (front !== null && rear !== null) {
-      const targetPitch = THREE.MathUtils.clamp(Math.atan2(front - rear, 2 * B), -0.35, 0.35);
+    if (keep.length >= 4) {
+      const targetPitch = Math.atan(slope);
       this.pitch += (targetPitch - this.pitch) * (1 - Math.exp(-dt * 4));
     }
     const l = this.latCache[0], r = this.latCache[1];

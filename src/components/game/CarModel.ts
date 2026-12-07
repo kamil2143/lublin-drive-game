@@ -18,6 +18,7 @@ export interface CarModel {
   readonly paintColor: string;
   setBrake(on: boolean, reverse: boolean): void;
   setHeadlights(on: boolean): void;
+  setBlinkers(left: boolean, right: boolean): void;
   wheelBase: number;
   track: number;
   length: number;
@@ -109,9 +110,22 @@ export function createCarModel(color = "#c8102e"): CarModel {
   const discMat = new THREE.MeshStandardMaterial({ color: "#8a8d92", metalness: 0.95, roughness: 0.35 });
   const caliperMat = new THREE.MeshStandardMaterial({ color: "#f2c200", metalness: 0.4, roughness: 0.35 });
   const ledWhite = new THREE.MeshBasicMaterial({ color: "#eaf6ff" });
-  const ledRedOff = new THREE.MeshBasicMaterial({ color: "#8a1414" });
-  const ledRed = new THREE.MeshBasicMaterial({ color: "#ff1f2d" });
+  const ledRedOff = new THREE.MeshBasicMaterial({ color: "#4a080c" }); // zgaszone wnętrze lampy (ciemne – obrys i stop są wyraźne)
+  const ledRed = new THREE.MeshBasicMaterial({ color: "#ff3a44" });
+  // światła pozycyjne: delikatnie świecący obrys kształtu lampy (zawsze włączony)
+  const ledRedGlow = new THREE.MeshBasicMaterial({ color: "#b3121c" });
+  const outline = (w: number, h: number, t: number, mat: THREE.Material) => {
+    const g = new THREE.Group();
+    g.add(
+      box(w + t, t, 0.006, mat, 0, h / 2, 0),
+      box(w + t, t, 0.006, mat, 0, -h / 2, 0),
+      box(t, h - t, 0.006, mat, -w / 2, 0, 0),
+      box(t, h - t, 0.006, mat, w / 2, 0, 0),
+    );
+    return g;
+  };
   const ledAmber = new THREE.MeshBasicMaterial({ color: "#ff9d1a" });
+  const ledAmberOn = new THREE.MeshBasicMaterial({ color: "#ffc23d" });
 
   // ---- nadwozie ----
   const surfaceRay = new THREE.Raycaster();
@@ -199,21 +213,37 @@ export function createCarModel(color = "#c8102e"): CarModel {
     stick(box(0.08, 0.02, 0.012, ledAmber, 0, 0, 0), sx * 0.86, 0.53, -1, 0.012);
     // tylna lampa LED (pozycyjna – stonowana czerwień)
     stick(box(0.42, 0.09, 0.02, ledRedOff, 0, 0, 0), sx * 0.62, 0.72, 1);
+    stick(outline(0.42, 0.09, 0.014, ledRedGlow), sx * 0.62, 0.72, 1, 0.024);
   }
   stick(box(WIDTH - 0.5, 0.025, 0.015, ledRedOff, 0, 0, 0), 0, 0.8, 1);
+  // cienka listwa pozycyjna przez całą szerokość (słabe świecenie)
+  stick(box(WIDTH - 0.56, 0.008, 0.006, ledRedGlow, 0, 0, 0), 0, 0.8, 1, 0.02);
 
   const brakeOn = new THREE.Group();
   brakeOn.name = "brake_on";
   for (const sx of [-1, 1]) brakeOn.add(placeOn(box(0.43, 0.095, 0.012, ledRed, 0, 0, 0), sx * 0.62, 0.72, 1, 0.014));
   brakeOn.add(placeOn(box(WIDTH - 0.5, 0.03, 0.012, ledRed, 0, 0, 0), 0, 0.8, 1, 0.012));
-  brakeOn.add(box(0.5, 0.025, 0.02, ledRed, 0, 1.12, 2.14));
+  // trzecie światło stopu: środek tylnej krawędzi dachu, nad szybą (nie na spojlerze)
+  body.add(box(0.4, 0.034, 0.04, ledRedOff, 0, 1.25, 1.03));
+  brakeOn.add(box(0.36, 0.022, 0.006, ledRed, 0, 1.25, 1.053));
   const reverseOn = new THREE.Group();
   reverseOn.name = "reverse_on";
   for (const sx of [-1, 1]) reverseOn.add(placeOn(box(0.12, 0.05, 0.012, ledWhite, 0, 0, 0), sx * 0.3, 0.62, 1, 0.014));
   const headOn = new THREE.Group();
   headOn.name = "head_on";
   for (const sx of [-1, 1]) headOn.add(placeOn(box(0.44, 0.1, 0.012, ledWhite, 0, 0, 0), sx * 0.64, 0.53, -1, 0.016));
-  body.add(brakeOn, reverseOn, headOn);
+  // kierunkowskazy: przód (przy reflektorze), tył (pod lampą), powtarzacz na lusterku
+  const blink: THREE.Group[] = [];
+  for (const sx of [-1, 1]) {
+    const g = new THREE.Group();
+    g.name = sx < 0 ? "blink_l" : "blink_r";
+    g.add(placeOn(box(0.11, 0.045, 0.012, ledAmberOn, 0, 0, 0), sx * 0.86, 0.53, -1, 0.02));
+    g.add(placeOn(box(0.22, 0.04, 0.012, ledAmberOn, 0, 0, 0), sx * 0.66, 0.655, 1, 0.02));
+    g.add(box(0.012, 0.03, 0.09, ledAmberOn, sx * 1.027, 0.95, -0.55));
+    g.visible = false;
+    blink.push(g);
+  }
+  body.add(brakeOn, reverseOn, headOn, ...blink);
 
   // tablice
   const plateMat = new THREE.MeshStandardMaterial({ map: plateTexture(), roughness: 0.5 });
@@ -305,6 +335,10 @@ export function createCarModel(color = "#c8102e"): CarModel {
     },
     setHeadlights(on: boolean) {
       headOn.visible = on;
+    },
+    setBlinkers(left: boolean, right: boolean) {
+      blink[0].visible = left;
+      blink[1].visible = right;
     },
   };
 }

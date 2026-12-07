@@ -29,13 +29,11 @@ export function TopBar({ game }: { game: Game | null }) {
           <Shuffle size={14} />
         </button>
       )}
-      <button className="hud-btn !px-2.5" onClick={() => hud.setSettings({ sound: !sound })} title="Dźwięk [K]" aria-label="Dźwięk">
-        {sound ? <Volume2 size={14} /> : <VolumeX size={14} />}
-      </button>
+      <SoundMenu sound={sound} />
       <button className="hud-btn !px-2.5" onClick={() => hud.set({ panel: hud.get().panel === "settings" ? null : "settings" })} title="Ustawienia" aria-label="Ustawienia">
         <SettingsIcon size={14} />
       </button>
-      <button className="hud-btn !px-2.5" onClick={() => hud.set({ panel: hud.get().panel === "help" ? null : "help" })} title="Sterowanie [Esc]" aria-label="Sterowanie">
+      <button className="hud-btn !px-2.5" onClick={() => hud.set({ panel: hud.get().panel === "help" ? null : "help" })} title="Sterowanie" aria-label="Sterowanie">
         <HelpCircle size={14} />
       </button>
       <button className="hud-btn !px-2.5" onClick={() => game?.toMenu()} title="Menu główne" aria-label="Menu główne">
@@ -45,17 +43,67 @@ export function TopBar({ game }: { game: Game | null }) {
   );
 }
 
-/** jedna dyskretna linia skrótów pod minimapą */
+/** głośniczek w pasku: rozwijany panel z głośnością gry i radia */
+function SoundMenu({ sound }: { sound: boolean }) {
+  const [open, setOpen] = useState(false);
+  const volume = useHud((s) => s.settings.volume);
+  const radioVolume = useHud((s) => s.settings.radioVolume ?? 0.55);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: PointerEvent) => {
+      if (!(e.target as HTMLElement).closest?.("[data-sound-menu]")) setOpen(false);
+    };
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  }, [open]);
+  // po przesunięciu suwaka oddaj klawiaturę grze (strzałki/WSAD znowu sterują autem)
+  const release = (e: React.PointerEvent<HTMLInputElement>) => e.currentTarget.blur();
+  const row = (label: string, value: number, set: (v: number) => void) => (
+    <label className="block">
+      <span className="hud-label mb-1.5 flex justify-between">
+        <span>{label}</span>
+        <span className="tabular-nums text-[var(--hud-text)]">{Math.round(value * 100)}%</span>
+      </span>
+      <input type="range" min={0} max={1} step={0.01} value={value} onPointerUp={release} onChange={(e) => set(parseFloat(e.target.value))} className="w-full accent-[#eef1f5]" />
+    </label>
+  );
+  return (
+    <div className="relative" data-sound-menu>
+      <button className="hud-btn !px-2.5" onClick={() => setOpen((o) => !o)} title="Dźwięk (K – wycisz)" aria-label="Dźwięk" aria-expanded={open}>
+        {sound ? <Volume2 size={14} /> : <VolumeX size={14} />}
+      </button>
+      {open && (
+        <div className="hud-panel absolute right-0 top-full z-50 mt-2 flex w-[220px] flex-col gap-3 rounded-lg p-3">
+          {row("Gra", volume, (v) => hud.setSettings({ volume: v, sound: true }))}
+          {row("Radio (V)", radioVolume, (v) => hud.setSettings({ radioVolume: v, sound: true }))}
+          <button className="hud-btn !h-8 justify-center" onClick={() => hud.setSettings({ sound: !sound })}>
+            {sound ? <VolumeX size={14} /> : <Volume2 size={14} />}
+            <span className="text-[12px]">{sound ? "Wycisz wszystko" : "Włącz dźwięk"}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** dyskretne skróty pod minimapą */
 export function KeyHints() {
   const cam = useHud((s) => s.cameraMode);
-  const items: [string, string][] = [["C", cam], ["R", "Reset"], ["M", "Mapa"], ["G", "Skrzynia"]];
+  const rows: [string, string][][] = [
+    [["C", cam], ["R", "Reset"], ["M", "Mapa"], ["G", "Skrzynia"]],
+    [["V", "Radio"], ["Z/X", "Kierunkowskazy"]],
+  ];
   return (
-    <div className="pointer-events-none flex w-[200px] items-center justify-between sm:w-[250px]">
-      {items.map(([k, label]) => (
-        <span key={k} className="hud-shadow flex items-center gap-1 text-[11px] text-[var(--hud-dim)]">
-          <span className="hud-key">{k}</span>
-          {label}
-        </span>
+    <div className="pointer-events-none flex w-[200px] flex-col gap-1 sm:w-[250px]">
+      {rows.map((items, i) => (
+        <div key={i} className={`flex items-center ${i === 0 ? "justify-between" : "justify-end gap-3"}`}>
+          {items.map(([k, label]) => (
+            <span key={k} className="hud-shadow flex items-center gap-1 text-[11px] text-[var(--hud-dim)]">
+              <span className="hud-key">{k}</span>
+              {label}
+            </span>
+          ))}
+        </div>
       ))}
     </div>
   );
@@ -79,17 +127,19 @@ function Modal({ title, children, onClose }: { title: string; children: React.Re
 
 const KEYS: [string, string][] = [
   ["W / ↑", "Gaz"],
-  ["S / ↓", "Hamulec, na postoju wsteczny"],
+  ["S / ↓", "Hamulec; po zatrzymaniu przytrzymaj – wsteczny"],
   ["A D / ← →", "Skręt"],
-  ["Spacja", "Ręczny – drift, z A/D i gazem bączki"],
+  ["Spacja", "Ręczny – wejście w drift; gaz + skręt w zakręt go podtrzymują, puszczenie wyprostowuje auto; wolno z A/D i gazem – bączki"],
   ["Shift", "Nitro"],
   ["G", "Skrzynia auto / manual (E ↑, Q ↓)"],
   ["R", "Reset na najbliższą drogę"],
   ["C", "Kamera"],
-  ["M / Tab", "Mapa i GPS"],
+  ["M / Tab / Esc", "Mapa i GPS"],
   ["N", "Losowy cel"],
   ["K", "Wycisz dźwięk"],
+  ["V", "Radio – następna stacja / wyłącz"],
   ["L", "Światła"],
+  ["Z / X", "Kierunkowskaz lewy / prawy"],
   ["Mysz", "Obrót kamery"],
 ];
 
@@ -158,6 +208,19 @@ export function SettingsPanel({ game }: { game: Game | null }) {
         <p className="mt-2 text-xs text-[var(--hud-faint)]">Wyostrzanie tekstur (CAS) i delikatna korekcja kolorów. Praktycznie bez wpływu na FPS.</p>
       </section>
       <section className="mb-5">
+        <h3 className="hud-label mb-2">Wygładzanie krawędzi (MSAA)</h3>
+        <Segmented
+          value={settings.msaa ?? 2}
+          options={[
+            { id: 1, label: "Wył." },
+            { id: 2, label: "2×" },
+            { id: 4, label: "4×" },
+          ]}
+          onChange={(v) => hud.setSettings({ msaa: v })}
+        />
+        <p className="mt-2 text-xs text-[var(--hud-faint)]">Usuwa poszarpane krawędzie budynków i auta. 4× wygląda najlepiej, ale kosztuje więcej FPS.</p>
+      </section>
+      <section className="mb-5">
         <h3 className="hud-label mb-2">Wczytywanie okolicy przy starcie</h3>
         <Segmented
           value={settings.preloadRadius}
@@ -181,6 +244,10 @@ export function SettingsPanel({ game }: { game: Game | null }) {
           </button>
           <input type="range" min={0} max={1} step={0.01} value={settings.volume} onChange={(e) => hud.setSettings({ volume: parseFloat(e.target.value), sound: true })} className="w-full accent-[#eef1f5]" />
         </div>
+      </section>
+      <section className="mt-5">
+        <h3 className="hud-label mb-2">Radio · {Math.round((settings.radioVolume ?? 0.55) * 100)}% <span className="normal-case opacity-60">(V – zmiana stacji)</span></h3>
+        <input type="range" min={0} max={1} step={0.01} value={settings.radioVolume ?? 0.55} onChange={(e) => hud.setSettings({ radioVolume: parseFloat(e.target.value) })} className="w-full accent-[#eef1f5]" />
       </section>
     </Modal>
   );
@@ -220,7 +287,16 @@ export function Toast() {
   if (!toast) return null;
   return (
     <div className={`hud-panel pointer-events-none fixed left-1/2 top-20 z-30 -translate-x-1/2 px-5 py-2 text-center transition-all duration-300 ${visible ? "translate-y-0 opacity-100" : "-translate-y-2 opacity-0"}`}>
-      <span className="hud-display text-[18px] font-semibold uppercase tracking-wide">{toast}</span>
+      <span className="hud-display text-[18px] font-semibold uppercase tracking-wide">
+        {/* [X] w treści = klawisz w ramce (jak w skrótach w rogu) */}
+        {toast.split(/(\[[^\]]{1,6}\])/).map((part, i) =>
+          /^\[.+\]$/.test(part) ? (
+            <span key={i} className="hud-key mx-1 align-middle !text-[12px]">{part.slice(1, -1)}</span>
+          ) : (
+            <span key={i}>{part}</span>
+          ),
+        )}
+      </span>
     </div>
   );
 }
@@ -247,6 +323,24 @@ export function RaceTimer() {
           {race.countdown}
         </div>
       )}
+    </div>
+  );
+}
+
+/** wyścig: jazda pod prąd – duży komunikat u góry */
+export function WrongWay() {
+  const on = useHud((s) => s.wrongWay && s.race.active);
+  if (!on) return null;
+  return (
+    <div className="pointer-events-none fixed left-1/2 top-[132px] z-30 -translate-x-1/2">
+      <div className="wrongway-pulse flex items-center gap-3 rounded-xl border border-[#ff4d4d]/70 bg-[rgba(40,6,8,0.82)] px-6 py-2.5 shadow-[0_0_30px_rgba(255,60,60,0.35)]">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#ff4d4d" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          {/* strzałka zawracania */}
+          <path d="M7 20V9a5 5 0 0 1 10 0v4" />
+          <path d="M13 10l4 4 4-4" />
+        </svg>
+        <span className="hud-display text-[30px] font-bold uppercase leading-none tracking-wider text-[#ff4d4d]">Zawróć!</span>
+      </div>
     </div>
   );
 }

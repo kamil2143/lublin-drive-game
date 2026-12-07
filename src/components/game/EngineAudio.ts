@@ -19,6 +19,8 @@ export class EngineAudio {
   private harm!: OscillatorNode;
   private subGain!: GainNode;
   private lp1!: BiquadFilterNode;
+  private drive!: GainNode;
+  private bodyGain!: GainNode;
   private engineGain!: GainNode;
   private intakeFilter!: BiquadFilterNode;
   private intakeGain!: GainNode;
@@ -33,6 +35,9 @@ export class EngineAudio {
   private volume = 0.7;
   private lastShift = 0;
   private lastLift = 0;
+  private lastLimiter = 0;
+  /** chwilowe wycięcie dźwięku silnika na odcince */
+  private cutGain!: GainNode;
   private lastImpact = 0;
   private smoothRpm = 900;
 
@@ -49,7 +54,7 @@ export class EngineAudio {
     this.brown = makeNoise(ctx, 2, true);
 
     this.master = ctx.createGain();
-    this.master.gain.value = this.enabled ? this.volume : 0;
+    this.master.gain.value = this.enabled && !this.paused ? this.volume : 0;
     const comp = ctx.createDynamicsCompressor();
     comp.threshold.value = -16;
     comp.ratio.value = 3;
@@ -65,6 +70,7 @@ export class EngineAudio {
     this.body.type = "triangle";
     const bodyGain = ctx.createGain();
     bodyGain.gain.value = 0.32;
+    this.bodyGain = bodyGain;
     this.harm = ctx.createOscillator();
     this.harm.type = "sine";
     const harmGain = ctx.createGain();
@@ -78,10 +84,13 @@ export class EngineAudio {
     lope.type = "sine";
     lope.frequency.value = 7;
     const lopeDepth = ctx.createGain();
-    lopeDepth.gain.value = 0.18;
+    lopeDepth.gain.value = 0.08; // delikatniej – mocne pulsowanie na wolnych obrotach męczyło ucho
     lope.connect(lopeDepth).connect(this.subGain.gain);
     (this as unknown as { lope: OscillatorNode }).lope = lope;
 
+    // wejście nasycenia zależne od obrotów: na wolnych mniej przesterowania (mniej "brzęczenia")
+    this.drive = ctx.createGain();
+    this.drive.gain.value = 0.6;
     const tube = ctx.createWaveShaper();
     tube.curve = tubeCurve(2.4);
     tube.oversample = "4x";
@@ -94,11 +103,23 @@ export class EngineAudio {
     lp2.Q.value = 0.5;
     const warmth = ctx.createBiquadFilter();
     warmth.type = "peaking";
-    warmth.frequency.value = 110;
-    warmth.gain.value = 5;
+    warmth.frequency.value = 85;
+    warmth.gain.value = 3;
+    // pasmo 140–300 Hz (buczenie/huczenie na wolnych obrotach) – lekko wycięte
+    const boom = ctx.createBiquadFilter();
+    boom.type = "peaking";
+    boom.frequency.value = 210;
+    boom.Q.value = 1.1;
+    boom.gain.value = -4;
+    // poniżej 38 Hz tylko „pompowanie” kompresora i dudnienie głośników
+    const hp = ctx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = 38;
+    hp.Q.value = 0.7;
     this.engineGain = ctx.createGain();
+    this.cutGain = ctx.createGain();
     this.engineGain.gain.value = 0.3;
-    mix.connect(tube).connect(this.lp1).connect(lp2).connect(warmth).connect(this.engineGain).connect(this.master);
+    mix.connect(this.drive).connect(tube).connect(this.lp1).connect(lp2).connect(warmth).connect(boom).connect(hp).connect(this.engineGain).connect(this.cutGain).connect(this.master);
 
     // ---------------- dolot / turbo ----------------
     const intakeSrc = loop(ctx, this.noise);
@@ -146,14 +167,29 @@ export class EngineAudio {
     for (const o of [this.sub, this.body, this.harm, lope]) o.start();
   }
 
+  /** wyciszenie na czas pauzy (np. otwarta mapa) – silnik nie gra „zamrożonych” obrotów */
+  private paused = false;
+
   setEnabled(on: boolean) {
     this.enabled = on;
-    if (this.ctx) this.master.gain.setTargetAtTime(on ? this.volume : 0, this.ctx.currentTime, 0.05);
+    this.applyGain();
   }
 
   setVolume(v: number) {
     this.volume = v;
-    if (this.ctx && this.enabled) this.master.gain.setTargetAtTime(v, this.ctx.currentTime, 0.05);
+    this.applyGain();
+  }
+
+  setPaused(on: boolean) {
+    if (this.paused === on) return;
+    this.paused = on;
+    this.applyGain(on ? 0.12 : 0.25);
+  }
+
+  private applyGain(tc = 0.05) {
+    if (!this.ctx) return;
+    const g = this.enabled && !this.paused ? this.volume : 0;
+    this.master.gain.setTargetAtTime(g, this.ctx.currentTime, tc);
   }
 
   /** wywoływane co klatkę */
@@ -171,8 +207,13 @@ export class EngineAudio {
     this.harm.frequency.setTargetAtTime(f * 2, now, 0.025);
     (this as unknown as { lope: OscillatorNode }).lope.frequency.setTargetAtTime(Math.max(4, f / 16), now, 0.1);
     const r = rpm / 7400;
-    this.lp1.frequency.setTargetAtTime(Math.min(900, 180 + load * 420 + r * 300), now, 0.06);
-    this.engineGain.gain.setTargetAtTime(0.22 + load * 0.22 + r * 0.08, now, 0.06);
+    // 0 na biegu jałowym → 1 od ~3500 obr/min: wolne obroty łagodniejsze, ciszej i bez ostrych harmonicznych
+    const lowK = Math.min(1, Math.max(0, (rpm - 900) / 2600));
+    this.drive.gain.setTargetAtTime(0.55 + 0.45 * lowK + load * 0.15, now, 0.08);
+    this.subGain.gain.setTargetAtTime(0.42 + 0.28 * lowK, now, 0.08);
+    this.bodyGain.gain.setTargetAtTime(0.2 + 0.12 * lowK, now, 0.08);
+    this.lp1.frequency.setTargetAtTime(Math.min(900, 150 + load * (220 + 200 * lowK) + r * 300), now, 0.06);
+    this.engineGain.gain.setTargetAtTime(0.16 + load * (0.12 + 0.1 * lowK) + r * 0.1, now, 0.06);
 
     this.intakeFilter.frequency.setTargetAtTime(380 + rpm * 0.12, now, 0.05);
     this.intakeGain.gain.setTargetAtTime(load * (0.02 + r * 0.08), now, 0.08);
@@ -190,6 +231,17 @@ export class EngineAudio {
       this.lastShift = t.shiftEvent;
       this.burble(now, 0.55);
     }
+    if (t.limiter !== this.lastLimiter) {
+      this.lastLimiter = t.limiter;
+      // odcinka: silnik na moment milknie, a w wydechu czasem strzeli
+      const g = this.cutGain.gain;
+      g.cancelScheduledValues(now);
+      g.setValueAtTime(g.value, now);
+      g.linearRampToValueAtTime(0.25, now + 0.012);
+      g.setValueAtTime(0.25, now + 0.05);
+      g.linearRampToValueAtTime(1, now + 0.075);
+      if (Math.random() < 0.35) this.backfire(now + 0.02, 0.35);
+    }
     if (t.liftOff !== this.lastLift) {
       this.lastLift = t.liftOff;
       this.backfire(now);
@@ -197,6 +249,26 @@ export class EngineAudio {
     }
     if (t.impact > this.lastImpact + 0.15) this.thump(now, t.impact);
     this.lastImpact = t.impact;
+  }
+
+  /** tyknięcie przekaźnika kierunkowskazu (wyższe przy zapaleniu, niższe przy zgaszeniu) */
+  blinkerClick(on: boolean) {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const at = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = this.noise;
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = on ? 2300 : 1700;
+    bp.Q.value = 4;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0, at);
+    g.gain.linearRampToValueAtTime(0.32, at + 0.002);
+    g.gain.exponentialRampToValueAtTime(0.001, at + 0.035);
+    src.connect(bp).connect(g).connect(this.master);
+    src.start(at, Math.random());
+    src.stop(at + 0.05);
   }
 
   /** basowe "burknięcie" przy zmianie biegu */

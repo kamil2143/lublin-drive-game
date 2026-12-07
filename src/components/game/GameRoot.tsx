@@ -8,11 +8,12 @@ import { StreetSign } from "@/components/hud/StreetSign";
 import { Speedometer } from "@/components/hud/Speedometer";
 import { GpsBar, VectorMinimap } from "@/components/hud/VectorMinimap";
 import { FullMap } from "@/components/hud/FullMap";
-import { Attribution, HelpPanel, KeyHints, RaceTimer, SettingsPanel, Toast, TopBar } from "@/components/hud/Panels";
+import { Attribution, HelpPanel, KeyHints, RaceTimer, SettingsPanel, Toast, TopBar, WrongWay } from "@/components/hud/Panels";
 import { LoadingScreen, MainMenu, RaceOverlay, SpawnOverlay } from "@/components/hud/MainMenu";
 import { TouchControls } from "@/components/hud/TouchControls";
 import { TokenGate } from "@/components/hud/TokenGate";
 import { MapDownload } from "@/components/hud/MapDownload";
+import { Splash } from "@/components/hud/Splash";
 
 /** źródło mapy: "google" = fotogrametria Google przez Cesium Ion (domyślnie), "local" = pobierana mapa GUGiK */
 const MAP_SOURCE = (process.env.NEXT_PUBLIC_MAP_SOURCE || "google").toLowerCase();
@@ -67,14 +68,15 @@ export default function GameRoot() {
     };
   }, [auth]);
 
-  const playing = phase === "playing" && !mapOpen;
+  const intro = useHud((s) => s.intro);
+  const playing = phase === "playing" && !mapOpen && !intro;
 
   return (
     <main className="fixed inset-0 overflow-hidden bg-[#0a0c10] select-none">
       <div ref={containerRef} className="cesium-host absolute inset-0 h-full w-full touch-none" />
 
       {playing && (
-        <div className="pointer-events-none absolute inset-0">
+        <div className="pointer-events-none absolute inset-0 hud-enter">
           <div className="absolute left-4 top-4 sm:left-6 sm:top-6">
             <StreetSign />
           </div>
@@ -104,6 +106,7 @@ export default function GameRoot() {
       <HelpPanel />
       <SettingsPanel game={game} />
       <Toast />
+      <WrongWay />
       <SpawnOverlay />
       {phase !== "token" && <LoadingScreen />}
       {MAP_SOURCE === "local" && !auth && (
@@ -112,6 +115,7 @@ export default function GameRoot() {
       {MAP_SOURCE !== "local" && checked && !auth && (
         <TokenGate onReady={(token, google, note) => { hud.set({ phase: "loading" }); setAuth({ token, google, note }); }} />
       )}
+      <Splash />
       {error && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-[#05040a] p-6 text-center text-white">
           <div>
