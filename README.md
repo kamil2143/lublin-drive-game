@@ -63,18 +63,22 @@ src/components/game/
   CesiumWorld.ts             Cesium: kafelki Google, niebo, wyostrzanie CAS, filtrowanie tekstur
   TilePicker.ts              raycasty CPU po trójkątach kafelków (grunt i przeszkody)
   CarModel.ts                model auta (lakier, koła, światła)
-  CarController.ts           fizyka arcade z asystentem stabilności
+  CarController.ts           fizyka arcade: asystent stabilności, drift na ręcznym, odcinka
+  Radio.ts                   radio internetowe (lubelskie stacje na żywo)
+  FloaterCleaner.ts          usuwanie latających brył fotogrametrii
   FollowCamera.ts            kamera: TPP blisko/daleko, maska, lot ptaka
-  EngineAudio.ts             syntezator silnika i opon (Web Audio API)
+  EngineAudio.ts             syntezator silnika, opon i odcinki (Web Audio API)
   Game.ts                    pętla gry, start z wczytaniem okolicy, GPS, wyścigi, granica obszaru
   StudioRoot.tsx             /studio (tylko dev): zdjęcia i film do menu
-src/components/hud/          menu, ekran ładowania, prędkościomierz, minimapa, pełna mapa, panele
+src/components/hud/          ekran powitalny, menu, ekran ładowania, prędkościomierz (kontrolki ręcznego i braku trakcji), minimapa, pełna mapa, panele
 ```
 
 ## Sterowanie
 
-`W/S` lub `↑/↓` gaz/hamulec · `A/D` lub `←/→` skręt · `Spacja` ręczny · `R` reset na drogę · `C` kamera ·
-`N` nowy cel · `L` światła · `M` wycisz · przeciąganie myszą – obrót kamery.
+`W/S` lub `↑/↓` gaz/hamulec · `A/D` lub `←/→` skręt · `Spacja` ręczny (drift: ręczny + skręt, podtrzymanie gazem) · `R` reset na drogę · `C` kamera ·
+`N` nowy cel · `L` światła · `V` radio / następna stacja · `Z/X` kierunkowskazy · `M`/`Tab`/`Esc` mapa (2× klik – trasa GPS) · przeciąganie myszą – obrót kamery.
+
+Głośniczek w prawym górnym rogu ma osobne suwaki głośności gry i radia. W wyścigach przy jeździe pod prąd pojawia się komunikat „Zawróć!”.
 
 Najlepsze czasy wyścigów zapisują się w `localStorage`.
 
@@ -116,14 +120,3 @@ Projekt powstał przede wszystkim po to, żeby w praktyce nauczyć się pracowa�
 ## Atrybucja
 
 Dane: © OpenStreetMap contributors (ODbL). W trybie Google: © Google (wymagane wyświetlanie atrybucji).
-
-
-## Nowe funkcje
-
-- **Drift na ręcznym** – poślizg tylko przy trzymanym ręcznym (Spacja), podtrzymanie gazem i skrętem, płynny powrót toru jazdy.
-- **Kontrolki na liczniku** – ikona ręcznego i mrugająca ikona braku trakcji.
-- **Odcinka** – słyszalne odcinanie obrotów, auto nie przyspiesza dalej na danym biegu.
-- **Radio na żywo** – lubelskie stacje (Radio Centrum, Eska Lublin, Radio Plus Lublin), zmiana klawiszem V.
-- **Głośność** – głośniczek w prawym górnym rogu: osobne suwaki gry i radia.
-- **Ekran powitalny** „Drive Lublin Game”, Esc otwiera mapę, trasa GPS podwójnym kliknięciem.
-- **Wyścigi** – start przodem do trasy, komunikat „Zawróć!” przy jeździe pod prąd.
