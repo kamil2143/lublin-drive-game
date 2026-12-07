@@ -117,3 +117,13 @@ Projekt powstał przede wszystkim po to, żeby w praktyce nauczyć się pracowa�
 
 Dane: © OpenStreetMap contributors (ODbL). W trybie Google: © Google (wymagane wyświetlanie atrybucji).
 
+
+## Nowe funkcje
+
+- **Drift na ręcznym** – poślizg tylko przy trzymanym ręcznym (Spacja), podtrzymanie gazem i skrętem, płynny powrót toru jazdy.
+- **Kontrolki na liczniku** – ikona ręcznego i mrugająca ikona braku trakcji.
+- **Odcinka** – słyszalne odcinanie obrotów, auto nie przyspiesza dalej na danym biegu.
+- **Radio na żywo** – lubelskie stacje (Radio Centrum, Eska Lublin, Radio Plus Lublin), zmiana klawiszem V.
+- **Głośność** – głośniczek w prawym górnym rogu: osobne suwaki gry i radia.
+- **Ekran powitalny** „Drive Lublin Game”, Esc otwiera mapę, trasa GPS podwójnym kliknięciem.
+- **Wyścigi** – start przodem do trasy, komunikat „Zawróć!” przy jeździe pod prąd.
