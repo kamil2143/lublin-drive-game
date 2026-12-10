@@ -7,6 +7,7 @@
 ![CesiumJS](https://img.shields.io/badge/CesiumJS-3D_Tiles-6CADDF)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-38B2AC?logo=tailwind-css&logoColor=white)
 
+<img width="1920" height="907" alt="zdjeciezgry" src="https://github.com/user-attachments/assets/9886f9d8-bef0-4be7-8c1c-8cd163e42f3e" />
 ## Zagraj online (bez instalacji)
 
 Aktualna wersja gry jest dostępna bezpośrednio w przeglądarce: **[lublin-drive-game.vercel.app](https://lublin-drive-game.vercel.app)**
