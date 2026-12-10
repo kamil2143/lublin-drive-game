@@ -40,6 +40,8 @@ Jazda odbywa się w obrysie zdefiniowanym w `src/lib/geo/playArea.ts`: Śródmie
 Wieniawa, Sławinek, Rury, LSM, Miasteczko Akademickie, Politechnika Lubelska, Arena Lublin, Aqua Lublin,
 Dworzec PKP i Dworzec Metropolitalny. Na granicy stoi niewidzialna ściana, a na mapie obszar jest
 obrysowany przerywaną linią (reszta przyciemniona). Po zmianie obrysu wygeneruj dane ponownie.
+<img width="1024" height="486" alt="obszar_mapy" src="https://github.com/user-attachments/assets/5cd11802-6e93-49e9-b6e6-7041d115e5f6" />
+
 
 ## Dane OpenStreetMap
 
@@ -71,7 +73,7 @@ src/components/game/
   EngineAudio.ts             syntezator silnika, opon i odcinki (Web Audio API)
   Game.ts                    pętla gry, start z wczytaniem okolicy, GPS, wyścigi, granica obszaru
   StudioRoot.tsx             /studio (tylko dev): zdjęcia i film do menu
-src/components/hud/          ekran powitalny, menu, ekran ładowania, prędkościomierz (kontrolki ręcznego i braku trakcji), minimapa, pełna mapa, panele
+src/components/hud/          ekran powitalny, menu, ekran ładowania, prędkościomierz, minimapa, pełna mapa, panele
 ```
 
 ## Sterowanie
@@ -92,6 +94,7 @@ Gra nigdy nie robi ich przy starcie. Przygotowuje je studio (tylko `npm run dev`
 2. „Zdjęcia” – 5 ujęć w pełnej ostrości (~4 min),
 3. „Film (40 s)” – każda klatka czeka na komplet kafelków, potem kodowanie VP9 w przeglądarce (~25–30 min, nie przełączaj karty).
 
+<img width="1919" height="913" alt="ekran_ladowania" src="https://github.com/user-attachments/assets/1a182aa5-9ae6-4369-ba89-e9e0d6d56a2b" />
 Zdjęcia i film pochodzą z Google Photorealistic 3D Tiles – przed publikacją gry sprawdź warunki Map Tiles API.
 
 ## Mapa 3D Lublina (GUGiK) – opcja offline
